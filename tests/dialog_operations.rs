@@ -35,6 +35,7 @@ use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 struct Call {
+    layer: DialogLayer,
     dialog: InviteDialog,
     peer: UdpSocket,
     endpoint: EndpointInnerRef,
@@ -94,7 +95,7 @@ impl Call {
         .local_contact(Some(format!("sip:local@{local}").try_into()?))
         .runtime(DialogSnapshotRuntime::default())
         .build()?;
-        let (states, _events) = layer.new_dialog_state_channel();
+        let (states, _events) = layer.new_dialog_event_channel();
         assert!(matches!(
             layer.restore_from_snapshot_detailed(snapshot, states, credential)?,
             rsipstack::dialog::v2managed::RestoreOutcome::Restored(_)
@@ -105,6 +106,7 @@ impl Call {
         let serving = endpoint.clone();
         tokio::spawn(async move { serving.serve().await });
         Ok(Self {
+            layer,
             dialog,
             peer,
             endpoint: endpoint.inner.clone(),
@@ -477,7 +479,7 @@ async fn interrupted_recovery_only_sends_fresh_bye_and_retains_evidence() -> Res
     snapshot.runtime.pending.operations = 3;
     snapshot.runtime.pending.negotiations = 1;
     snapshot.local_cseq = 42;
-    let (states, _) = layer.new_dialog_state_channel();
+    let (states, _) = layer.new_dialog_event_channel();
     assert!(matches!(
         layer.restore_from_snapshot_detailed(snapshot.clone(), states.clone(), None)?,
         rsipstack::dialog::v2managed::recovery::RestoreOutcome::RecoveryRequired(_)
@@ -579,5 +581,298 @@ async fn failed_offerless_answer_acks_then_terminates_with_persistence_enabled()
     assert!(result.signaling_result().is_err());
     assert_eq!(result.response().unwrap().status_code, StatusCode::OK);
     assert!(result.dialog_state().is_terminated());
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_drain_preserves_dropped_work_and_keeps_quiet_calls_alive() -> Result {
+    let call = Call::new().await?;
+    let operation = call.dialog.start_request(Method::Info, None, None)?;
+    drop(operation);
+    let (request, source) = call.receive().await?;
+    call.layer.close_admission();
+    assert!(matches!(
+        call.dialog.start_request(Method::Options, None, None),
+        Err(AdmissionError::LayerClosed)
+    ));
+    let report = call.layer.drain(Duration::from_millis(20)).await;
+    assert!(report.timed_out);
+    assert!(!report.is_drained());
+    assert_eq!(report.remaining.operations.len(), 1);
+    assert!(
+        call.dialog
+            .diagnostics()
+            .snapshot
+            .runtime
+            .pending
+            .operations
+            > 0
+    );
+    call.answer(&request, source, StatusCode::OK).await?;
+    let report = call.layer.drain(Duration::from_secs(2)).await;
+    assert!(report.is_drained(), "{report:?}");
+    assert!(report
+        .persistence
+        .iter()
+        .all(|p| matches!(p.result, Some(Ok(())))));
+    assert!(call.dialog.state().is_confirmed());
+    assert_eq!(call.layer.len(), 1);
+    // Explicit cleanup is still allowed after the normal admission gate closes.
+    let bye = call.dialog.start_termination(Default::default())?;
+    loop {
+        let (request, source) = call.receive().await?;
+        call.answer(&request, source, StatusCode::OK).await?;
+        if request.method == Method::Bye {
+            break;
+        }
+        assert_eq!(request.method, Method::Info); // A previously queued UDP retransmission.
+    }
+    bye.wait().await.signaling_result().map_err(Clone::clone)?;
+    assert!(call.layer.drain(Duration::from_secs(2)).await.is_drained());
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_body_has_one_content_type_and_moves_existing_bytes() -> Result {
+    use rsipstack::dialog::v2managed::{Body, InviteOptions};
+    let bytes = Vec::from(&b"v=0\r\n"[..]);
+    let address = bytes.as_ptr();
+    let body = Body::sdp(bytes);
+    assert_eq!(address, body.as_bytes().as_ptr());
+    let bytes = body.into_bytes();
+    assert_eq!(address, bytes.as_ptr());
+    let options: rsipstack::dialog::v2managed::InviteOption = InviteOptions::default()
+        .body(Body::sdp("v=0\r\n"))
+        .headers(vec![Header::ContentType("text/plain".into())])
+        .into();
+    assert_eq!(options.content_type.as_deref(), Some("application/sdp"));
+    assert!(options.headers.unwrap().is_empty());
+    let call = Call::new().await?;
+    let operation = call.dialog.start_request_body(
+        Method::Info,
+        Some(vec![Header::ContentType("application/incorrect".into())]),
+        Body::text("hello"),
+    )?;
+    let (request, source) = call.receive().await?;
+    assert_eq!(request.body, b"hello");
+    assert_eq!(
+        request
+            .headers
+            .iter()
+            .filter(|h| h.name().eq_ignore_ascii_case("Content-Type"))
+            .count(),
+        1
+    );
+    assert!(request
+        .headers
+        .iter()
+        .any(|h| matches!(h, Header::ContentType(value) if value.value() == "text/plain")));
+    call.answer(&request, source, StatusCode::OK).await?;
+    operation
+        .wait()
+        .await
+        .signaling_result()
+        .map_err(Clone::clone)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_drain_waits_for_storage_and_reports_failure_separately() -> Result {
+    let store = Storage::new(Reason::OutgoingRequest);
+    let call = Call::configured(Some(store.clone()), None).await?;
+    let operation = call.dialog.start_request(Method::Options, None, None)?;
+    tokio::time::timeout(Duration::from_secs(2), store.entered.cancelled()).await?;
+    let report = call.layer.drain(Duration::from_millis(20)).await;
+    assert!(report.timed_out);
+    assert!(!report.remaining.operations.is_empty());
+    store.fail.store(true, Ordering::SeqCst);
+    store.release.cancel();
+    assert!(operation.wait().await.signaling_result().is_err());
+    let report = call.layer.drain(Duration::from_secs(2)).await;
+    assert!(report.is_drained(), "{report:?}");
+    assert!(report
+        .persistence
+        .iter()
+        .any(|p| matches!(p.result, Some(Err(_)))));
+    assert!(call
+        .dialog
+        .diagnostics()
+        .persistence
+        .unwrap()
+        .failure
+        .is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_refer_helpers_use_owned_requests_and_correct_headers() -> Result {
+    let call = Call::new().await?;
+    let refer = call
+        .dialog
+        .start_refer("sip:transfer@example.test", None, None)?;
+    let (request, source) = call.receive().await?;
+    assert_eq!(request.method, Method::Refer);
+    assert!(request
+        .headers
+        .iter()
+        .any(|h| matches!(h, Header::ReferTo(v) if v.value() == "sip:transfer@example.test")));
+    call.answer(&request, source, StatusCode::Accepted).await?;
+    refer
+        .wait()
+        .await
+        .signaling_result()
+        .map_err(Clone::clone)?;
+    let notify = call
+        .dialog
+        .start_notify_refer(StatusCode::OK, "terminated;reason=noresource")?;
+    let (request, source) = call.receive().await?;
+    assert_eq!(request.method, Method::Notify);
+    assert_eq!(request.body, b"SIP/2.0 200 OK\r\n");
+    assert!(request
+        .headers
+        .iter()
+        .any(|h| matches!(h, Header::Event(v) if v.value() == "refer")));
+    assert!(request.headers.iter().any(
+        |h| matches!(h, Header::SubscriptionState(v) if v.value() == "terminated;reason=noresource")
+    ));
+    assert!(request
+        .headers
+        .iter()
+        .any(|h| matches!(h, Header::ContentType(v) if v.value() == "message/sipfrag")));
+    call.answer(&request, source, StatusCode::OK).await?;
+    notify
+        .wait()
+        .await
+        .signaling_result()
+        .map_err(Clone::clone)?;
+    call.layer.close_admission();
+    assert!(matches!(
+        call.dialog
+            .start_refer("sip:transfer@example.test", None, None),
+        Err(AdmissionError::LayerClosed)
+    ));
+    Ok(())
+}
+
+fn glare_policy(attempts: usize) -> rsipstack::dialog::v2managed::GlareRetryPolicy {
+    rsipstack::dialog::v2managed::GlareRetryPolicy {
+        max_attempts: std::num::NonZeroUsize::new(attempts).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn managed_glare_retry_owns_backoff_and_retains_every_response() -> Result {
+    let call = Call::new().await?;
+    let operation = call.dialog.start_reinvite_body_with_retry(
+        None,
+        rsipstack::dialog::v2managed::Body::sdp("v=0\r\n"),
+        ReinviteOptions::default(),
+        glare_policy(2),
+    )?;
+    let waiter = operation.clone();
+    drop(operation);
+    let (first, source) = call.receive().await?;
+    assert_eq!(first.method, Method::Invite);
+    call.answer(&first, source, StatusCode::RequestPending)
+        .await?;
+    let (ack, _) = call.receive().await?;
+    assert_eq!(ack.method, Method::Ack);
+    // The retry sequence was already admitted; drain cannot silently cancel it.
+    call.layer.close_admission();
+    let mut bytes = [0; 8192];
+    let (len, source) =
+        tokio::time::timeout(Duration::from_secs(5), call.peer.recv_from(&mut bytes)).await??;
+    let SipMessage::Request(second) = SipMessage::try_from(&bytes[..len])? else {
+        panic!("expected retry")
+    };
+    assert_eq!(second.method, Method::Invite);
+    assert_eq!(
+        second.cseq_header()?.seq()?,
+        first.cseq_header()?.seq()? + 1
+    );
+    assert_ne!(second.via_header()?, first.via_header()?);
+    call.answer(&second, source, StatusCode::NotAcceptableHere)
+        .await?;
+    let result = tokio::time::timeout(Duration::from_secs(2), waiter.wait()).await?;
+    result.signaling_result().map_err(Clone::clone)?;
+    assert_eq!(result.attempts().len(), 2);
+    assert_eq!(
+        result.attempts()[0].response().unwrap().status_code,
+        StatusCode::RequestPending
+    );
+    assert_eq!(
+        result.response().unwrap().status_code,
+        StatusCode::NotAcceptableHere
+    );
+    assert!(call.layer.drain(Duration::from_secs(1)).await.is_drained());
+    assert!(call.dialog.state().is_confirmed());
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_glare_limit_and_cancel_do_not_discard_491() -> Result {
+    use rsipstack::dialog::v2managed::GlareRetryError;
+    for cancel in [false, true] {
+        let call = Call::new().await?;
+        let operation = call.dialog.start_reinvite_body_with_retry(
+            None,
+            rsipstack::dialog::v2managed::Body::sdp("v=0\r\n"),
+            ReinviteOptions::default(),
+            glare_policy(if cancel { 3 } else { 1 }),
+        )?;
+        let (request, source) = call.receive().await?;
+        call.answer(&request, source, StatusCode::RequestPending)
+            .await?;
+        assert_eq!(call.receive().await?.0.method, Method::Ack);
+        if cancel {
+            operation.request_cancellation();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), operation.wait()).await?;
+        assert_eq!(result.attempts().len(), 1);
+        assert_eq!(
+            result.response().unwrap().status_code,
+            StatusCode::RequestPending
+        );
+        if cancel {
+            assert!(matches!(
+                result.signaling_result(),
+                Err(GlareRetryError::Cancelled)
+            ));
+        } else {
+            assert!(matches!(
+                result.signaling_result(),
+                Err(GlareRetryError::AttemptsExhausted)
+            ));
+        }
+        assert!(call.layer.drain(Duration::from_secs(1)).await.is_drained());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_glare_backoff_stops_when_call_ends() -> Result {
+    use rsipstack::dialog::v2managed::GlareRetryError;
+    let call = Call::new().await?;
+    let operation = call.dialog.start_reinvite_body_with_retry(
+        None,
+        rsipstack::dialog::v2managed::Body::sdp("v=0\r\n"),
+        ReinviteOptions::default(),
+        glare_policy(3),
+    )?;
+    let (request, source) = call.receive().await?;
+    call.answer(&request, source, StatusCode::RequestPending)
+        .await?;
+    assert_eq!(call.receive().await?.0.method, Method::Ack);
+    let bye = call.dialog.start_termination(Default::default())?;
+    let (request, source) = call.receive().await?;
+    assert_eq!(request.method, Method::Bye);
+    call.answer(&request, source, StatusCode::OK).await?;
+    bye.wait().await.signaling_result().map_err(Clone::clone)?;
+    let result = tokio::time::timeout(Duration::from_secs(1), operation.wait()).await?;
+    assert!(matches!(
+        result.signaling_result(),
+        Err(GlareRetryError::DialogEnded)
+    ));
+    assert_eq!(result.attempts().len(), 1);
     Ok(())
 }

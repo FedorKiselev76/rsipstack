@@ -1,4 +1,12 @@
 #![doc = include_str!("../../PROXY-API-EXPERIMENT.md")]
+/// Owned proxy operations use the same generation namespace as managed dialogs.
+/// These are the existing owned proxy types; the root paths remain aliases for
+/// compatibility. No dialog or B2BUA is created by this interface.
+pub mod v2managed {
+    pub use super::{
+        ProxyConfig, ProxyError, ProxyLayer, ProxyOperation, ProxyProgress, ProxyTarget,
+    };
+}
 mod routing;
 pub use routing::{ProxyConfig, ProxyTarget};
 

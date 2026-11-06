@@ -1,3 +1,4 @@
+#![doc = include_str!("../../../MANAGED-DIALOG-API.md")]
 //! Managed dialog API: owned operations, receipt-based responses and private live state.
 //!
 //! Handles cannot be converted to legacy dialogs or used to mutate live SIP state.
@@ -26,9 +27,7 @@
 
 //! ```compile_fail
 //! # async fn wrong(result: rsipstack::dialog::v2managed::operation::OperationCompletion) {
-//! if let rsipstack::dialog::v2managed::dialog::DialogState::Info(_, _, handle) = result.dialog_state() {
-//!     handle.respond(rsipstack::sip::StatusCode::OK, None, None).await;
-//! }
+//! result.dialog_state().start_response(rsipstack::sip::StatusCode::OK, None, None);
 //! # }
 //! ```
 //! ```compile_fail
@@ -39,6 +38,18 @@
 
 #![deny(deprecated)]
 
+mod admission;
+pub use admission::*;
+mod control;
+pub use control::{
+    DialogDiagnostics, DrainReport, LayerDiagnostics, PendingOperation, PersistenceDrain,
+};
+pub mod glare;
+pub use glare::*;
+pub mod body;
+pub use body::{Body, InviteOptions};
+pub mod events;
+pub use events::*;
 pub mod dialog;
 pub mod dialog_layer;
 mod results;
@@ -53,7 +64,7 @@ pub use super::{
     initial_operation::{CancelCompletion, CancelOperation},
     invitation::InviteOption,
     lifecycle::*,
-    operation::{AdmissionError, OperationAttempt, OperationError, OperationId, ResponseOrigin},
+    operation::{OperationAttempt, OperationError, OperationId, ResponseOrigin},
     persistence::*,
     recovery::{RestoreError, RestoreOutcome},
     reinvite::{AckBody, InviteAnswerHandler, ReinviteOptions},
@@ -105,7 +116,7 @@ pub mod termination {
 }
 /// Shared immutable call configuration.
 pub mod invitation {
-    pub use super::InviteOption;
+    pub use super::{InviteOption, InviteOptions};
 }
 
 pub use super::{

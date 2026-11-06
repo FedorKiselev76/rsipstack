@@ -258,3 +258,6 @@ managed public tests with the internal `rsipstack_no_legacy` cfg. This is an
 architectural audit, not a Cargo feature or a supported deployment option.
 Consumers do not need to set it. CI runs the audit independently of ordinary
 legacy/managed compatibility tests.
+
+Managed examples, capability differences and the operation-drain contract are in
+[MANAGED-DIALOG-API.md](MANAGED-DIALOG-API.md).

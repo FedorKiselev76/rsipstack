@@ -2,7 +2,7 @@
 mod interop_support;
 use interop_support::{App, AppResult};
 use rsipstack::{
-    proxy::{ProxyConfig, ProxyLayer, ProxyTarget},
+    proxy::v2managed::{ProxyConfig, ProxyLayer, ProxyTarget},
     sip::{HeadersExt, Method},
 };
 

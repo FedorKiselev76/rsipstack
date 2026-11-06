@@ -70,7 +70,7 @@ async fn main() -> Result {
     let serving = endpoint.clone();
     let server = tokio::spawn(async move { serving.serve().await });
     let peer_task = tokio::spawn(run_peer(peer, endpoint.inner.clone(), stop.clone()));
-    let (states, _events) = layer.new_dialog_state_channel();
+    let (states, _events) = layer.new_dialog_event_channel();
 
     let (dialog, initial) = layer.start_invite(
         InviteOption {

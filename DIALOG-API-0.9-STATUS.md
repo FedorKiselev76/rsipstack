@@ -6,6 +6,28 @@ local experimental changes, not a published release. Consumer branches record
 an exact stack revision in their experiment notes. The selected architecture is in
 [DIALOG-API-0.9-PROPOSAL.md](DIALOG-API-0.9-PROPOSAL.md).
 
+## Managed interface additions
+
+The local `codex/dialog-api-isolation` branch now separates phase-only
+`DialogState` from the ordered `DialogEvent` stream. Incoming requests carry a
+managed responder, while notifications never carry response capabilities.
+`Body` and `InviteOptions` build typed bodies without copying an existing Vec.
+Managed admission closure, bounded signaling drain and read-only diagnostics
+share a private tracker; explicit cleanup and incoming protocol handling remain
+available during drain. This is not endpoint/transaction retirement.
+
+`start_refer` and `start_notify_refer` use the owned executor.
+Opt-in `start_reinvite_with_retry` retains every attempt and applies RFC 3261
+491 backoff. Cancellation and dialog termination stop later attempts; dropping
+observers does not. Existing `start_reinvite` remains a single attempt.
+Proxy operations are also available under `proxy::v2managed`; their root paths
+remain compatible aliases to the same owned implementation.
+
+See [MANAGED-DIALOG-API.md](MANAGED-DIALOG-API.md) for compiled examples,
+capability differences and the exact drain contract. Standalone managed
+subscriptions/publications are the next separate block and are not implemented
+by these additions.
+
 ## Run the result
 
 From this checkout:
@@ -338,7 +360,7 @@ concurrency interleaving, a complete constructor audit or full consumer parity.
 | Restricted recovery | `start_recovery_termination` sends a fresh BYE outside the live registry, preserving original pending evidence in checkpoints. Pending initial ACK is rejected. This is best-effort termination from known routing, not transaction/SDP replay or a general recovery controller. |
 | Initial INVITE | Owned initial operation and explicit cancellation added in the working tree, with setup tests above. Advanced early-branch control and complete consumer coverage remain. |
 | Incoming responses | Send/ACK receipts added to existing command machinery, including PRACK queuing. Incoming driver ownership and full re-INVITE/transport-failure coverage remain. |
-| Shutdown and overload | Existing protocol lifetimes remain. Managed admission cutoff, complete drain, queue limits and typed overload are not implemented. |
+| Shutdown and overload | Managed admission cutoff and bounded signaling/persistence drain are implemented. Endpoint retirement, queue limits and a general overload policy remain outside this mechanism. |
 | Compatibility | Raw construction and owned-copy isolation have public tests. Mixed legacy/new methods and all mutation paths still require audit. |
 
 ## Three-consumer evaluation
@@ -362,8 +384,7 @@ CSeq, retained pending evidence, stale-save merging and absence of resurrection.
 
 These are working consumer adapters to the implemented experimental surface,
 not certification of the full target design. Adopting and qualifying the new
-initial operations and incoming response receipts, plus a general bounded
-shutdown API, remain release work.
+initial operations and incoming response receipts, plus endpoint retirement and production qualification, remain release work.
 PRACK and session timers remain disabled in the outbound service and signaling
 agent. Existing compiler warnings in consumers are outside this change.
 

@@ -1,6 +1,6 @@
 #![cfg(feature = "platform-tokio")]
 use rsipstack::{
-    proxy::{ProxyConfig, ProxyLayer, ProxyOperation, ProxyTarget},
+    proxy::v2managed::{ProxyConfig, ProxyLayer, ProxyOperation, ProxyTarget},
     sip::{Header, HeadersExt, Method, Request, Response, SipMessage, StatusCode, ToTypedHeader},
     transaction::{
         endpoint::{EndpointInnerRef, EndpointOption},
@@ -503,7 +503,7 @@ async fn endpoint_shutdown_reports_interruption_and_releases_transactions() -> R
     node.stop.cancel();
     assert!(matches!(
         tokio::time::timeout(DEADLINE, operation.wait()).await?,
-        Err(rsipstack::proxy::ProxyError::DriverStopped)
+        Err(rsipstack::proxy::v2managed::ProxyError::DriverStopped)
     ));
     assert_eq!(node.endpoint.get_stats().running_transactions, 0);
     Ok(())

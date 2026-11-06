@@ -2,7 +2,10 @@
 #![cfg(feature = "platform-tokio")]
 #![deny(deprecated)]
 use rsipstack::{
-    dialog::v2managed::{dialog::DialogState, dialog_layer::DialogLayer},
+    dialog::v2managed::{
+        dialog_layer::DialogLayer,
+        events::{DialogEvent, DialogNotification},
+    },
     sip::{Header, HeadersExt, Method, Request, Response, SipMessage, StatusCode},
     transaction::EndpointBuilder,
     transport::{udp::UdpConnection, TransportLayer},
@@ -41,7 +44,7 @@ async fn managed_early_bye_finishes_the_owned_invite_and_retires_the_registry() 
         .build();
     let endpoint_inner = endpoint.inner.clone();
     let layer = Arc::new(DialogLayer::new(endpoint_inner.clone()));
-    let (states, mut events) = layer.new_dialog_state_channel();
+    let (states, mut events) = layer.new_dialog_event_channel();
     let (calls, mut incoming) = mpsc::unbounded_channel();
     let mut transactions = endpoint.incoming_transactions()?;
     let router = layer.clone();
@@ -53,7 +56,7 @@ async fn managed_early_bye_finishes_the_owned_invite_and_retires_the_registry() 
                 value = transactions.recv() => match value { Some(tx) => tx, None => break },
             };
             if let Some(dialog) = router.match_dialog(&transaction) {
-                dialog.start_incoming_request(transaction).unwrap();
+                let _ = dialog.start_incoming_request(transaction).unwrap();
             } else {
                 calls
                     .send(
@@ -90,6 +93,8 @@ async fn managed_early_bye_finishes_the_owned_invite_and_retires_the_registry() 
             break r;
         }
     };
+    // Closing application admission must not stop a peer BYE or its final INVITE response.
+    layer.close_admission();
     let mut bye = invite.clone();
     bye.method = Method::Bye;
     bye.headers.unique_push(Header::CSeq("2 BYE".into()));
@@ -120,7 +125,7 @@ async fn managed_early_bye_finishes_the_owned_invite_and_retires_the_registry() 
     assert!(dialog.state().is_terminated());
     timeout(Duration::from_secs(2), async {
         while let Some(event) = events.recv().await {
-            if let DialogState::Terminated(id, _) = event {
+            if let DialogEvent::Notification(DialogNotification::Terminated(id, _)) = event {
                 assert_eq!(id, dialog.id());
                 return;
             }
@@ -130,5 +135,28 @@ async fn managed_early_bye_finishes_the_owned_invite_and_retires_the_registry() 
     .await?;
     layer.remove_dialog(&dialog.id());
     assert!(layer.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_layer_returns_the_unconsumed_initial_transaction() -> Result {
+    use rsipstack::transaction::{
+        key::{TransactionKey, TransactionRole},
+        Transaction,
+    };
+    let endpoint = EndpointBuilder::new().build();
+    let layer = DialogLayer::new(endpoint.inner.clone());
+    let (events, _receiver) = layer.new_dialog_event_channel();
+    layer.close_admission();
+    let request = Request::try_from("INVITE sip:local@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK-closed\r\nFrom: <sip:peer@127.0.0.1>;tag=peer\r\nTo: <sip:local@127.0.0.1>\r\nCall-ID: closed-layer\r\nCSeq: 1 INVITE\r\nContact: <sip:peer@127.0.0.1>\r\nContent-Length: 0\r\n\r\n")?;
+    let key = TransactionKey::from_request(&request, TransactionRole::Server)?;
+    let transaction = Transaction::new_server(key, request.clone(), endpoint.inner.clone(), None);
+    let error = match layer.start_incoming_invite(transaction, events, None) {
+        Err(error) => error,
+        Ok(_) => panic!("closed layer admitted a new call"),
+    };
+    assert_eq!(error.transaction.unwrap().original, request);
+    assert!(layer.is_empty());
+    assert!(layer.drain(Duration::from_millis(20)).await.is_drained());
     Ok(())
 }

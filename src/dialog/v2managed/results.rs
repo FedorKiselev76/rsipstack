@@ -58,6 +58,7 @@ impl OperationCompletion {
 #[must_use]
 pub struct InitialInviteOperation(
     pub(super) crate::dialog::initial_operation::InitialInviteOperation,
+    pub(super) Arc<control::Control>,
 );
 impl InitialInviteOperation {
     pub fn operation(&self) -> DialogOperation {
@@ -67,7 +68,16 @@ impl InitialInviteOperation {
         OperationCompletion::from_core(self.0.wait().await)
     }
     pub fn cancel(&self) -> CancelOperation {
-        self.0.cancel()
+        let operation = self.0.cancel();
+        let waiter = operation.clone();
+        self.1.track(
+            Some(self.0.operation().id().dialog().clone()),
+            "cancel",
+            async move {
+                waiter.wait().await;
+            },
+        );
+        operation
     }
 }
 #[derive(Clone)]
