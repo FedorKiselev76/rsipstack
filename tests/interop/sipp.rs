@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 mod bridge;
 mod extended;
 mod faults;
+mod managed_subscription;
 mod prack_sdp;
 mod prack_uas;
 mod publication;

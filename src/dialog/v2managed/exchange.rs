@@ -122,13 +122,23 @@ impl Drop for Ticket {
 /// Shared transaction/authentication primitives. The caller serializes any
 /// usage-specific state updates before releasing the next queued command.
 pub(super) async fn send(
+    transaction: Transaction,
+    credential: Option<&Credential>,
+    trace: &Trace,
+    next_cseq: impl FnMut() -> crate::Result<u32>,
+) -> core::result::Result<Response, OperationError> {
+    send_observed(transaction, credential, trace, next_cseq, |_| {}).await
+}
+pub(super) async fn send_observed(
     mut transaction: Transaction,
     credential: Option<&Credential>,
     trace: &Trace,
     mut next_cseq: impl FnMut() -> crate::Result<u32>,
+    mut sending: impl FnMut(&Request),
 ) -> core::result::Result<Response, OperationError> {
     let mut auth = AuthRetry::new();
     loop {
+        sending(&transaction.original);
         trace.state.lock().attempts.push(ExchangeAttempt {
             request: transaction.original.clone(),
             transport_accepted: false,

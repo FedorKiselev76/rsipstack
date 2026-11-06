@@ -21,10 +21,12 @@ converted between the two generations. Registration remains a separate API.
 | Recovery | Boolean restore wrapper | `restore_from_snapshot_detailed`, inspect every outcome |
 | Live state inspection | Internal fields / mixed state | `state`, `snapshot`, `diagnostics` (owned data only) |
 | Stop accepting commands | Application-owned coordination | `close_admission`, then `drain` with a time budget |
+| Event subscriptions | Borrowed subscription dialogs | `SubscriptionLayer`, owned exchanges and response receipts |
+| Event publication | Borrowed publication dialog | `Publication`, ETags and serialized exchanges |
 | Proxy | `rsipstack::proxy::ProxyLayer` | `rsipstack::proxy::v2managed::ProxyLayer` (same owned implementation) |
 
-The managed API does not yet replace standalone subscription usages (`SUBSCRIBE`).
-Event publication is available through the separate managed `Publication` type. An in-dialog `REFER` or `NOTIFY` can be sent with
+Standalone `SUBSCRIBE`/`NOTIFY` usages use `SubscriptionLayer` and `SubscriptionDialog`.
+Event publication uses the separate managed `Publication` type. An in-dialog `REFER` or `NOTIFY` can be sent with
 `start_request` and the appropriate extension headers; this does not implement a
 subscription manager. `start_refer` and `start_notify_refer` build the transfer headers and SIP-fragment
 body and use ordinary owned operations. The legacy `reinvite_with_glare_retry`
@@ -223,3 +225,81 @@ Publication contexts have no BYE or re-INVITE methods. Automatic refresh schedul
 publication-store persistence and recovery of publication ETags remain application
 policy. The dialog checkpoint configuration applies to INVITE dialogs and does
 not silently persist event publication state.
+
+
+## Standalone subscriptions
+
+`SubscriptionLayer::new(endpoint)` owns a separate subscription registry.
+Alternatively, retain `dialog_layer.subscriptions()` to share command admission
+and pending-operation accounting with an existing managed dialog layer. Clones
+of a subscription layer share the same registry; repeated calls to
+`subscriptions()` create independent registries.
+
+```rust,no_run
+use rsipstack::dialog::v2managed::{
+    subscription_event_channel, SubscriptionLayer, SubscriptionOptions,
+    SubscriptionEventType,
+};
+use rsipstack::sip::Uri;
+async fn subscribe(layer: &SubscriptionLayer, local: Uri, resource: Uri)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let (events, mut notifications) = subscription_event_channel();
+    let options = SubscriptionOptions::new(
+        local.clone(), resource, local, SubscriptionEventType::new("presence")?, 300,
+    );
+    let (attempt, operation) = layer.start_subscription(options, events)?;
+    let completion = operation.wait().await;
+    completion.signaling_result().map_err(Clone::clone)?;
+    // Also inspect the actual final SIP status; a received rejection is not a send error.
+    println!("{:?}", completion.response());
+    // An endpoint dispatcher must concurrently pass incoming NOTIFY to this layer.
+    // A 2xx SUBSCRIBE alone does not establish a subscription usage.
+    if let Some(event) = notifications.recv().await { println!("{event:?}"); }
+    for branch in attempt.branches() { println!("{:?}", branch.status()); }
+    Ok(())
+}
+```
+
+The dispatcher calls `receive_notify(transaction)` synchronously in receive
+order, then passes `IncomingNotify` to its event-package policy. Valid NOTIFY can
+arrive before the initial SUBSCRIBE response; different remote tags create
+independent branches. Matching includes the complete dialog identity and Event
+package/id. Routing is learned from NOTIFY, not the initial SUBSCRIBE response.
+`start_response(200, None)` accepts a notification through a response receipt.
+Rejected dispatch returns the transaction and suggested status, allowing the
+application to send the error through `Transaction::start_final_response`.
+
+`SubscriptionDialog::start_refresh(expires, body)` and `start_unsubscribe()`
+return owned `ExchangeOperation` observers. Refreshes arm Timer N, including
+authentication retries. Unsubscribe waits for a terminal NOTIFY; a successful
+response alone does not end the usage. New refreshes stop after admission closes;
+unsubscribe and required incoming protocol work remain available.
+
+For a notifier, use `receive_subscribe(transaction, NotifierOptions, events)` for
+initial requests and refreshes. Authorize and validate the event package first.
+`start_accept(granted_expiry, NotifyState, body)` queues both the response and the
+mandatory NOTIFY, returning separate observers for them. The granted expiry cannot
+exceed the request. Expires=0 produces a terminal notification. `start_reject`
+handles authentication, unsupported packages and application rejection.
+`SubscriptionDialog::start_notify` sends later resource updates. Policy work that
+changes the resource representation should be serialized by the application.
+
+Expiry and missing NOTIFY terminate usages and remove active registry entries;
+notifier expiry also sends a terminal NOTIFY. A bounded terminal responder accepts
+late terminal NOTIFY crossing local expiry without resurrecting the subscription.
+Fork discovery and terminal responder retention last at most the endpoint's
+64*T1 interval (restarted for authentication attempts). `diagnostics()` exposes
+these counts separately from active usages and accepted operations.
+
+Drain waits for admitted exchanges, incoming response handlers and required
+NOTIFY waits. It leaves quiet live subscriptions intact and does not wait for
+fork discovery, terminal responder retention or transaction-cache retirement.
+Applications choose whether to unsubscribe before draining.
+
+These are standalone usages: sharing an INVITE dialog with subscription usages,
+implicit REFER subscriptions, event-list/body composition, authentication of
+incoming requests, automatic client refresh policy and subscription persistence
+remain separate responsibilities. INVITE snapshot/checkpoint settings do not
+persist subscription state. Unsupported extensions such as conditional 204
+notifications are not negotiated by this interface.

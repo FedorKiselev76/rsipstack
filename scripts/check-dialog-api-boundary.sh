@@ -9,4 +9,4 @@ cargo check "$@" --locked --no-default-features --features platform-tokio --lib
 # deliberately omits legacy adapters and hides compatibility module paths.
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg rsipstack_no_legacy" \
   cargo test "$@" --locked --no-default-features --features platform-tokio \
-  --test dialog_operations --test managed_dialogs --test managed_publication
+  --test dialog_operations --test managed_dialogs --test managed_publication --test managed_subscription

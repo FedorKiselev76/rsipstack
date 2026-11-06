@@ -424,6 +424,7 @@ pub struct Stack {
     pub sender: DialogStateSender,
     pub states: Arc<Mutex<Vec<DialogState>>>,
     pub incoming: mpsc::UnboundedReceiver<InviteDialog>,
+    pub event_transactions: mpsc::UnboundedReceiver<rsipstack::transaction::Transaction>,
     pub uri: Uri,
     pub wire: Wire,
     pub faults: Option<faults::Control>,
@@ -450,17 +451,22 @@ impl Drop for Stack {
 
 impl Stack {
     pub async fn start(transport: &str, dir: &Path) -> TestResult<Self> {
-        Self::start_inner(transport, dir, None).await
+        Self::start_inner(transport, dir, None, false).await
     }
 
     pub async fn with_faults(dir: &Path, rules: Vec<faults::Rule>) -> TestResult<Self> {
-        Self::start_inner("udp", dir, Some(rules)).await
+        Self::start_inner("udp", dir, Some(rules), false).await
+    }
+
+    pub async fn start_events(transport: &str, dir: &Path) -> TestResult<Self> {
+        Self::start_inner(transport, dir, None, true).await
     }
 
     async fn start_inner(
         transport: &str,
         dir: &Path,
         rules: Option<Vec<faults::Rule>>,
+        route_events: bool,
     ) -> TestResult<Self> {
         let cancel = CancellationToken::new();
         let layer = TransportLayer::new(cancel.child_token());
@@ -526,6 +532,7 @@ impl Stack {
         let handlers = Arc::new(Mutex::new(Vec::new()));
         let (sender, mut receiver) = layer.new_dialog_state_channel();
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
+        let (event_tx, event_transactions) = mpsc::unbounded_channel();
         let states = Arc::new(Mutex::new(Vec::new()));
         let mut stack = Self {
             cancel,
@@ -536,6 +543,7 @@ impl Stack {
             sender: sender.clone(),
             states: states.clone(),
             incoming,
+            event_transactions,
             uri: uri.clone(),
             wire,
             faults,
@@ -575,6 +583,15 @@ impl Stack {
             .tasks
             .push(errors.spawn("transaction router", async move {
                 while let Some(mut tx) = transactions.recv().await {
+                    if route_events
+                        && matches!(
+                            tx.original.method,
+                            Method::Subscribe | Method::Notify | Method::Publish
+                        )
+                    {
+                        event_tx.send(tx).required()?;
+                        continue;
+                    }
                     let dialog = if let Some(d) = dialogs.match_dialog(&tx) {
                         Some(d)
                     } else if tx.original.method == Method::Invite

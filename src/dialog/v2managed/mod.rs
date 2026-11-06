@@ -38,6 +38,8 @@
 
 #![deny(deprecated)]
 
+pub mod subscription;
+pub use subscription::*;
 pub mod publication;
 pub use publication::*;
 pub mod exchange;
