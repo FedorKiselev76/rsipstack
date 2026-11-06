@@ -29,6 +29,37 @@ durable storage adapter or production graceful-shutdown implementation.
 
 ## Verified in this working tree
 
+### Separate proxy API
+
+`rsipstack::proxy` now owns single-target stateful forwarding without allocating
+dialogs. [PROXY-API-EXPERIMENT.md](PROXY-API-EXPERIMENT.md) describes routing,
+operation observation, cancellation, endpoint shutdown and scope. Its example is
+included in module documentation and compiled by the documentation tests.
+
+The existing transaction engine gained an explicit forwarding mode. It relays
+forked/repeated 2xx and reliable provisional responses, dispatches end-to-end ACK,
+keeps CANCEL/non-2xx ACK hop-by-hop, and handles proxy Timer C. UA transactions
+retain their existing behavior. This block adds no further public transaction
+event variants beyond the earlier response-receipt change.
+
+After the final Timer C changes, 744 library tests, 2 ownership/restore tests,
+11 confirmed-operation tests, 9 setup-operation tests and 10 proxy-operation
+tests passed. The eleven PJSIP/SIPp proxy scenarios passed over UDP/TCP; artifacts
+are in `target/interop/results/20261106T191635Z-37197/`. The broader 206-scenario
+regression suite passed with persistence enabled before that final proxy-specific
+Timer C refinement (`target/interop/results/20261106T191111Z-32197/`).
+All targets, the Embassy library check and formatting passed. Documentation
+tests passed (74 passed, one ignored), including the public proxy example.
+
+The signaling agent now has a separate opt-in proxy startup mode and Starlark
+`proxy_route` contract. Three additional native proxy tests passed alongside the
+existing 10 library, 7 contract and 34 UDP tests (2 UDP entries remain ignored).
+Nine embedding/policy tests and compilation of all host targets with the
+`sip-agent` feature passed. Matching policies live in a separate local configuration
+branch; existing policies continue to select B2BUA mode. The native agent listener
+is UDP, while the stack's external proxy suite also covers TCP. This does not
+complete the agent's initial-call/fork migration in B2BUA mode.
+
 ### Initial-call operations and response receipts
 
 The working tree now adds `DialogLayer::start_invite`,
@@ -118,13 +149,15 @@ concurrency interleaving, a complete constructor audit or full consumer parity.
 ## Three-consumer evaluation
 
 The target is one common API, not three sets of application-specific hooks.
-All consumer changes are isolated in local `codex/rsipstack-api09` branches.
-Their production worktrees are unchanged. No PR or remote publication was made.
+All consumer changes are in local `codex/rsipstack-api09` branches. Tests use
+isolated worktrees. A normal checkout may be switched to this branch explicitly
+for local builds; no production service was deployed or configuration published.
+No PR or remote publication was made.
 
 | Consumer style | Current validation | Adapted behavior / remaining boundary |
 | --- | --- | --- |
 | Durable outbound call service | 142 library tests passed, 1 ignored; all targets compile. | Confirmed INFO/OPTIONS/re-INVITE/BYE use owned operations. Late successful renegotiation cleanup is explicit application policy using its completion receipt. Interrupted snapshots stay outside the live registry and use recovery-only BYE. Initial INVITE/CANCEL use owned operations; abandoning call setup explicitly requests cancellation as application policy. Incoming replies await send receipts. |
-| Programmable signaling agent | 10 library + 7 contract + 34 UDP tests passed; 2 UDP entries ignored; all package targets compile. | Removed prepared requests and application CSeq reservation for managed dialogs. An independent writer commits native snapshots and merges them with business state without stale actor rollback. Native recovery uses the same cleanup API. Incoming in-dialog replies await send receipts. Initial setup, unselected forks and legacy records without native metadata retain existing paths. |
+| Programmable signaling agent | 10 library + 7 contract + 34 UDP + 3 proxy tests passed; 2 UDP entries ignored; 9 embedding tests passed; all host targets with the feature compile. | Removed prepared requests and application CSeq reservation for managed dialogs. An independent writer commits native snapshots and merges them with business state without stale actor rollback. Native recovery uses the same cleanup API. Incoming in-dialog replies await send receipts. Initial setup, unselected forks and legacy records without native metadata retain existing paths. Separate proxy mode delegates forwarding to the new proxy layer. |
 | Media B2BUA | 143 library tests passed; all targets compile; debug binaries built offline. | Confirmed keepalive OPTIONS and teardown BYE are stack-owned. Dropping probe observation no longer aborts accepted SIP work. Initial INVITE/CANCEL and incoming responses use the new operations/receipts. Media/SDP policy, the re-INVITE bridge and UAS WaitAck termination retain their existing paths. |
 
 A graceful restart test now waits for observed SIP quiescence before shutdown;

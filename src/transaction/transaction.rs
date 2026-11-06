@@ -186,6 +186,10 @@ pub struct Transaction {
     successful_acks: AckCache,
     pub(crate) operation: Option<Arc<crate::dialog::operation::OperationTrace>>,
     response_acks: Vec<ResponseProducer>,
+    /// Proxy response retransmission and successful ACK belong to the end UAs.
+    pub(crate) proxy_forwarding: bool,
+    pub(crate) proxy_timeout_cancel: Option<crate::platform::CancellationToken>,
+    proxy_timeout_cancelled: bool,
     response_origin: crate::dialog::operation::ResponseOrigin,
     local_responses: Vec<Response>,
     /// Defer the first successful ACK until an application supplies its body.
@@ -247,6 +251,9 @@ impl Transaction {
             dialog_route_set: None,
             operation: None,
             response_acks: Vec::new(),
+            proxy_forwarding: false,
+            proxy_timeout_cancel: None,
+            proxy_timeout_cancelled: false,
             response_origin: crate::dialog::operation::ResponseOrigin::Unknown,
             local_responses: Vec::new(),
             successful_acks: AckCache::new(),
@@ -290,6 +297,10 @@ impl Transaction {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn last_response_origin(&self) -> crate::dialog::operation::ResponseOrigin {
+        self.response_origin
     }
 
     pub(crate) fn track_receipt_times(&mut self, enabled: bool) {
@@ -345,6 +356,15 @@ impl Transaction {
             _ => TransactionType::ServerNonInvite,
         };
         Transaction::new(tx_type, key, original, connection, endpoint_inner)
+    }
+
+    /// A separately dispatched end-to-end ACK has no server transaction. In
+    /// particular, a second ACK with the same branch must reach the router even
+    /// while the first is awaiting application admission or a transport send.
+    pub(crate) fn mark_stateless_ack(&mut self) {
+        debug_assert_eq!(self.original.method, Method::Ack);
+        self.endpoint_inner.transactions.remove(&self.key);
+        self.is_cleaned_up = true;
     }
     // send client request
     pub async fn send(&mut self) -> Result<()> {
@@ -634,6 +654,9 @@ impl Transaction {
 
         let reliable = self.reliable_provisional.lock().clone();
         if submission.producer.is_some()
+            && !(self.proxy_forwarding
+                && self.state == TransactionState::Accepted
+                && submission.response.status_code.kind() == StatusCodeKind::Successful)
             && matches!(
                 self.state,
                 TransactionState::Accepted
@@ -752,7 +775,9 @@ impl Transaction {
             .last_response
             .as_ref()
             .filter(|_| {
-                new_state == TransactionState::Accepted && self.state != TransactionState::Accepted
+                !self.proxy_forwarding
+                    && new_state == TransactionState::Accepted
+                    && self.state != TransactionState::Accepted
             })
             .and_then(|resp| DialogId::try_from((resp, TransactionRole::Server)).ok())
             .and_then(|dialog_id| self.add_ack_cseq_route(&dialog_id));
@@ -769,7 +794,7 @@ impl Transaction {
         }
         if let Some(producer) = &producer {
             producer.trace().transported();
-            if final_response && self.original.method == Method::Invite {
+            if final_response && self.original.method == Method::Invite && !self.proxy_forwarding {
                 self.response_acks.push(producer.clone());
             }
         }
@@ -1493,7 +1518,7 @@ impl Transaction {
         }
         if self.transaction_type == TransactionType::ClientInvite
             && resp.status_code.kind() == StatusCodeKind::Successful
-            && resp.has_multiple_vias()
+            && (self.proxy_forwarding || resp.has_multiple_vias())
         {
             // A response with an upstream Via belongs to a forwarding transaction.
             // Its TU must receive every 2xx, including retransmissions and forks,
@@ -1571,7 +1596,7 @@ impl Transaction {
             == TransactionType::ClientInvite
             && new_state == TransactionState::Accepted;
 
-        if !is_client_invite_2xx_in_accepted && self.state == new_state {
+        if !self.proxy_forwarding && !is_client_invite_2xx_in_accepted && self.state == new_state {
             if let Some(last) = self.last_response.as_ref() {
                 // A reliable provisional (RFC 3262) with a new RSeq is a new
                 // response even when status and body repeat; the TU must
@@ -1602,11 +1627,30 @@ impl Transaction {
         // Accepted alone so Timer M can fire and the §7.2 2xx-retransmit
         // absorption window is preserved.
         let auto_ack_client_invite = self.transaction_type == TransactionType::ClientInvite
+            && !(self.proxy_forwarding
+                && self.response_origin == crate::dialog::operation::ResponseOrigin::Local)
             && (new_state == TransactionState::Completed
                 || (new_state == TransactionState::Accepted
                     && (!self.defer_success_ack || self.last_ack.is_some())));
 
         self.transition(new_state).ok();
+
+        // RFC 3261 16.6: a stateful proxy refreshes Timer C on 101..199.
+        // Once cancellation was requested by Timer C, keep its bounded final
+        // response deadline instead of extending it with more provisionals.
+        if self.proxy_forwarding
+            && self.transaction_type == TransactionType::ClientInvite
+            && (101..200).contains(&resp.status_code.code())
+            && !self.proxy_timeout_cancelled
+        {
+            if let Some(timer) = self.timer_c.take() {
+                self.endpoint_inner.timers.cancel(timer);
+            }
+            self.timer_c = Some(self.endpoint_inner.timers.timeout(
+                self.endpoint_inner.option.timerc,
+                TransactionTimer::TimerC(self.key.clone()),
+            ));
+        }
 
         observer(
             &resp,
@@ -1774,6 +1818,17 @@ impl Transaction {
             TransactionState::Proceeding => {
                 // Non-INVITE Timer E/F is handled above, including Proceeding.
                 if matches!(timer, TransactionTimer::TimerC(_)) {
+                    if !self.proxy_timeout_cancelled {
+                        if let Some(cancel) = &self.proxy_timeout_cancel {
+                            self.proxy_timeout_cancelled = true;
+                            cancel.cancel();
+                            self.timer_c = Some(self.endpoint_inner.timers.timeout(
+                                self.endpoint_inner.option.t1x64,
+                                TransactionTimer::TimerC(self.key.clone()),
+                            ));
+                            return Ok(());
+                        }
+                    }
                     // Inform TU about timeout
                     let timeout_response = self.endpoint_inner.make_response(
                         &self.original,
@@ -1963,34 +2018,40 @@ impl Transaction {
                         );
                         self.timer_l.replace(timer_l);
 
-                        let timer_g = self.endpoint_inner.timers.timeout(
-                            self.endpoint_inner.option.t1,
-                            TransactionTimer::TimerG(
-                                self.key.clone(),
+                        // A stateful proxy retains the server transaction, but
+                        // neither retransmits 2xx itself nor consumes end-to-end
+                        // ACKs. ProxyLayer enables independent ACK dispatch.
+                        if !self.proxy_forwarding {
+                            let timer_g = self.endpoint_inner.timers.timeout(
                                 self.endpoint_inner.option.t1,
-                            ),
-                        );
-                        self.timer_g.replace(timer_g);
+                                TransactionTimer::TimerG(
+                                    self.key.clone(),
+                                    self.endpoint_inner.option.t1,
+                                ),
+                            );
+                            self.timer_g.replace(timer_g);
 
-                        if let Some(ref resp) = self.last_response {
-                            let dialog_id = DialogId::try_from((resp, TransactionRole::Server))?;
-                            // Route the ACK by dialog AND INVITE CSeq: the ACK
-                            // of an earlier re-INVITE can arrive after a newer
-                            // one was answered, and must reach its own
-                            // transaction (RFC 3261 §13.2.2.4). A non-2xx ACK
-                            // matches by branch (§17.2.3) — unreachable here,
-                            // Accepted only carries 2xx. `respond` adds the
-                            // CSeq route before sending the 2xx (an ACK can
-                            // arrive before this transition).
-                            self.add_ack_cseq_route(&dialog_id);
-                            self.endpoint_inner
-                                .waiting_ack
-                                .insert(dialog_id, self.key.clone());
+                            if let Some(ref resp) = self.last_response {
+                                let dialog_id =
+                                    DialogId::try_from((resp, TransactionRole::Server))?;
+                                // Route the ACK by dialog AND INVITE CSeq: the ACK
+                                // of an earlier re-INVITE can arrive after a newer
+                                // one was answered, and must reach its own
+                                // transaction (RFC 3261 §13.2.2.4). A non-2xx ACK
+                                // matches by branch (§17.2.3) — unreachable here,
+                                // Accepted only carries 2xx. `respond` adds the
+                                // CSeq route before sending the 2xx (an ACK can
+                                // arrive before this transition).
+                                self.add_ack_cseq_route(&dialog_id);
+                                self.endpoint_inner
+                                    .waiting_ack
+                                    .insert(dialog_id, self.key.clone());
+                            }
+                            debug!(
+                                key = %self.key,
+                                "entered Accepted state (server); Timer L and Timer G armed, waiting for ACK"
+                            );
                         }
-                        debug!(
-                            key = %self.key,
-                            "entered Accepted state (server); Timer L and Timer G armed, waiting for ACK"
-                        );
                     }
                     TransactionType::ClientInvite => {
                         // RFC 6026 §7.2: client INVITE 2xx-Accepted entry.
