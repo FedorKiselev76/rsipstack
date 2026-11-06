@@ -950,13 +950,8 @@ impl DialogInner {
             affinity_connection,
         );
 
-        if destination.is_some() {
-            tx.destination = destination;
-        } else if let Some(route) = tx.original.route_header() {
-            if let Ok(first_route) = route.typed() {
-                tx.destination = SipAddr::try_from(&first_route.uri).ok();
-            }
-        }
+        tx.dialog_route_set = Some(self.route_set.lock().clone());
+        tx.destination = destination;
 
         self.bind_persistence(&tx);
         match tx.send().await {
@@ -1199,10 +1194,9 @@ impl DialogInner {
             out.push(Contact::from(uri.clone()).into());
         }
 
-        {
-            let route_set = self.route_set.lock();
-            out.extend(route_set.iter().cloned().map(Header::Route));
-        }
+        let (request_uri, routes) =
+            crate::sip::routing::encode(self.remote_uri.lock().clone(), &self.route_set.lock())?;
+        out.extend(routes.into_iter().map(Header::Route));
 
         out.push(Header::MaxForwards(70.into()));
 
@@ -1237,7 +1231,7 @@ impl DialogInner {
 
         let mut request = crate::sip::Request {
             method,
-            uri: self.remote_uri.lock().clone(),
+            uri: request_uri,
             headers: out.into(),
             body: body.unwrap_or_default(),
             version: crate::sip::Version::V2,
@@ -1542,11 +1536,7 @@ impl DialogInner {
         self.bind_persistence(&tx);
         self.reserve_invite(&tx)?;
 
-        if let Some(route) = tx.original.route_header() {
-            if let Ok(first_route) = route.typed() {
-                tx.destination = SipAddr::try_from(&first_route.uri).ok();
-            }
-        }
+        tx.dialog_route_set = Some(self.route_set.lock().clone());
         let need_fallback_retry;
         let mut send_error = None;
         match tx.send().await {
@@ -1862,8 +1852,7 @@ impl DialogInner {
                                 if reliable_sdp {
                                     // The offer was answered in PRACK. The final
                                     // response repeats it; ACK must not negotiate again.
-                                    tx.last_ack =
-                                        Some(self.endpoint_inner.make_ack(&tx.original, &resp)?);
+                                    tx.last_ack = Some(tx.make_ack(&resp)?);
                                     tx.send_ack(tx.connection.clone()).await
                                 } else {
                                     self.answer_reinvite(&mut tx, &resp, handler).await
