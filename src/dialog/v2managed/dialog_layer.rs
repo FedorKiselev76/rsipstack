@@ -3,8 +3,8 @@ use crate::{sip::Uri, transaction::endpoint::EndpointInnerRef};
 
 /// A registry owned by this API. It cannot share live handles with a legacy layer.
 pub struct DialogLayer(
-    Arc<crate::dialog::dialog_layer::DialogLayer>,
-    Arc<control::Control>,
+    pub(super) Arc<crate::dialog::dialog_layer::DialogLayer>,
+    pub(super) Arc<control::Control>,
 );
 impl DialogLayer {
     pub fn new(endpoint: EndpointInnerRef) -> Self {

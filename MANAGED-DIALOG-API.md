@@ -23,8 +23,8 @@ converted between the two generations. Registration remains a separate API.
 | Stop accepting commands | Application-owned coordination | `close_admission`, then `drain` with a time budget |
 | Proxy | `rsipstack::proxy::ProxyLayer` | `rsipstack::proxy::v2managed::ProxyLayer` (same owned implementation) |
 
-The managed API does not currently replace standalone subscription/publication
-usages (`SUBSCRIBE` / `PUBLISH`). An in-dialog `REFER` or `NOTIFY` can be sent with
+The managed API does not yet replace standalone subscription usages (`SUBSCRIBE`).
+Event publication is available through the separate managed `Publication` type. An in-dialog `REFER` or `NOTIFY` can be sent with
 `start_request` and the appropriate extension headers; this does not implement a
 subscription manager. `start_refer` and `start_notify_refer` build the transfer headers and SIP-fragment
 body and use ordinary owned operations. The legacy `reinvite_with_glare_retry`
@@ -193,3 +193,33 @@ async fn inspect_shutdown(layer: &DialogLayer) {
 `Body::sdp(existing_vec)` moves the existing allocation. Transport serialization
 and protocol retention can still require copies; this is not a claim of end-to-end
 zero-copy SIP. Raw byte methods remain available for forwarding arbitrary bodies.
+
+
+## Event publication
+
+`layer.publication(PublicationOptions::new(caller, resource, "presence"))` creates
+an owned RFC 3903 publication context. `start_publish(Body, expires)` creates or
+modifies state; `start_refresh(expires)` sends an empty body and the latest ETag;
+`start_remove()` sends Expires: 0 and remains available during admission closure.
+Requests to the same resource within the layer are serialized through their final
+responses. Authentication retries retain their response history. PUBLISH does not
+learn To tags, Contact targets or Record-Route from a response.
+
+`ExchangeOperation::tracking_id()` identifies the entry in layer diagnostics.
+Results preserve observed SIP responses separately from signaling errors.
+`Publication::status()` exposes the last known ETag, expiry and uncertainty.
+A 412 invalidates that context's ETag; retrying an initial publication with state
+is an explicit application decision. A malformed successful response or transport
+timeout must not be mistaken for proof that remote state was unchanged.
+
+For a server, `layer.incoming_publication(transaction)` returns an owned request
+with `event()`, `if_match()` and `expires()` accessors. The application authorizes
+the event package, atomically updates its state store, and then uses
+`start_accept(etag, granted_expiry)` or `start_response(status, headers)`.
+The receipt observes transmission. Dropping every responder without replying
+produces 501; incoming exchanges participate in the layer drain.
+
+Publication contexts have no BYE or re-INVITE methods. Automatic refresh scheduling,
+publication-store persistence and recovery of publication ETags remain application
+policy. The dialog checkpoint configuration applies to INVITE dialogs and does
+not silently persist event publication state.

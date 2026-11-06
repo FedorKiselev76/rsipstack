@@ -15,6 +15,7 @@ mod extended;
 mod faults;
 mod prack_sdp;
 mod prack_uas;
+mod publication;
 mod registration;
 mod session_timer;
 mod soak;

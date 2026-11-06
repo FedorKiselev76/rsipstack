@@ -17,6 +17,7 @@ pub struct PendingOperation {
     pub sequence: u64,
     pub dialog: Option<DialogId>,
     pub kind: &'static str,
+    pub context: Option<String>,
     /// The observer was interrupted. Completion cannot be inferred.
     pub observation_interrupted: bool,
 }
@@ -82,6 +83,7 @@ impl DrainReport {
 pub(super) struct Control {
     admission_closed: Mutex<bool>,
     state: Mutex<ControlState>,
+    publication_queues: Mutex<BTreeMap<String, Weak<super::exchange::Queue>>>,
 }
 struct ControlState {
     next: u64,
@@ -92,12 +94,23 @@ impl Control {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             admission_closed: Mutex::new(false),
+            publication_queues: Mutex::new(BTreeMap::new()),
             state: Mutex::new(ControlState {
                 next: 0,
                 operations: BTreeMap::new(),
                 dialogs: BTreeMap::new(),
             }),
         })
+    }
+    pub fn publication_queue(&self, resource: String) -> Arc<super::exchange::Queue> {
+        let mut queues = self.publication_queues.lock();
+        if let Some(queue) = queues.get(&resource).and_then(Weak::upgrade) {
+            return queue;
+        }
+        queues.retain(|_, weak| weak.strong_count() > 0);
+        let queue = Arc::new(super::exchange::Queue::new());
+        queues.insert(resource, Arc::downgrade(&queue));
+        queue
     }
     pub fn admit(&self) -> core::result::Result<MutexGuard<'_, bool>, AdmissionError> {
         let gate = self.admission_closed.lock();
@@ -141,7 +154,16 @@ impl Control {
         dialog: Option<DialogId>,
         kind: &'static str,
         future: impl Future<Output = ()> + Send + 'static,
-    ) {
+    ) -> u64 {
+        self.track_context(dialog, kind, None, future)
+    }
+    pub fn track_context(
+        self: &Arc<Self>,
+        dialog: Option<DialogId>,
+        kind: &'static str,
+        context: Option<String>,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> u64 {
         let sequence = {
             let mut state = self.state.lock();
             state.next += 1;
@@ -152,6 +174,7 @@ impl Control {
                     sequence,
                     dialog,
                     kind,
+                    context,
                     observation_interrupted: false,
                 },
             );
@@ -167,6 +190,7 @@ impl Control {
             future.await;
             guard.completed = true;
         });
+        sequence
     }
     pub fn diagnostics(&self) -> LayerDiagnostics {
         let admission_closed = self.closed();

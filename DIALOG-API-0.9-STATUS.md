@@ -24,9 +24,10 @@ Proxy operations are also available under `proxy::v2managed`; their root paths
 remain compatible aliases to the same owned implementation.
 
 See [MANAGED-DIALOG-API.md](MANAGED-DIALOG-API.md) for compiled examples,
-capability differences and the exact drain contract. Standalone managed
-subscriptions/publications are the next separate block and are not implemented
-by these additions.
+capability differences and the exact drain contract. Standalone managed subscriptions remain the next separate block. Managed
+publication now covers create, refresh, modify, remove, ETag rotation, authentication
+and server response ownership, with four UDP regressions and two SIPp scenarios
+(UDP/TCP). Publication-store persistence remains application-owned.
 
 ## Run the result
 

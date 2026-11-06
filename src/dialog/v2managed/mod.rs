@@ -38,6 +38,10 @@
 
 #![deny(deprecated)]
 
+pub mod publication;
+pub use publication::*;
+pub mod exchange;
+pub use exchange::{ExchangeAttempt, ExchangeCompletion, ExchangeOperation};
 mod admission;
 pub use admission::*;
 mod control;

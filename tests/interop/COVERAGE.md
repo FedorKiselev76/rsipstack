@@ -251,3 +251,11 @@ Two separately selected UDP variants run parallel calls and repeated automatic
 UPDATE/re-INVITE refreshes against SIPp with one lost response per round. They
 check registry/transaction cleanup, endpoint/layer release, runtime task counts,
 and post-warmup RSS growth. See [SOAK.md](SOAK.md) for bounds, artifacts and limits.
+
+### Managed event publication
+
+The `publication` filter covers create, refresh, modify and removal through the
+managed publication API against SIPp over UDP and TCP. It checks ETag rotation,
+empty refresh/removal bodies and that response Record-Route/Contact do not alter
+PUBLISH routing. These cases do not claim automatic renewal or durable publication
+store recovery.
