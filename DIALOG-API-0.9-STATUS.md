@@ -15,8 +15,8 @@ cargo run --offline --example dialog_operations
 ```
 
 The example starts a small peer on loopback UDP and needs no external SIP service.
-It establishes a call through the existing `do_invite_async` API, then uses owned
-operations for INFO, re-INVITE and BYE. It checks:
+It establishes a call through `start_invite`, then uses owned operations for INFO,
+re-INVITE and BYE. It checks:
 
 - INFO receives a peer 200.
 - re-INVITE receives a peer 488, is ACKed, and leaves the call confirmed.
@@ -28,6 +28,42 @@ bounded signaling demonstration, not a PJSIP/SIPp interoperability run, RTP test
 durable storage adapter or production graceful-shutdown implementation.
 
 ## Verified in this working tree
+
+### Initial-call operations and response receipts
+
+The working tree now adds `DialogLayer::start_invite`,
+`InitialInviteOperation::cancel`, and `start_response` on `InviteDialog` and
+`TransactionHandle`. These additions remain experimental. CallAPI and the media B2BUA now use owned
+initial INVITEs, explicit cancellation and response receipts. The signaling agent
+uses incoming in-dialog response receipts but retains its separate initial/fork
+path; full initial-call migration is not complete.
+
+The latest library/public-API run passed 744 library tests, two ownership/restore
+tests, eleven confirmed-operation tests and nine new UDP setup-operation tests.
+The new tests cover dropped waiters, cancellation before first poll, deferred
+CANCEL with separate INVITE/CANCEL responses, a late 200 followed by ACK/BYE,
+response persistence barriers/failure, matching ACK and missing ACK, owner loss,
+duplicate final admission, a final response queued until PRACK, and cancellation
+after an authentication retry waiting for that attempt's own provisional response.
+
+All-targets compilation, the Embassy library check, formatting and the runnable
+example also passed. Documentation tests passed (73 passed, one ignored).
+A fresh PJSIP/SIPp regression run passed all 206 scenarios with
+`RSIPSTACK_INTEROP_CHECKPOINTS=1` after these initial-call changes. Raw artifacts
+are in `target/interop/results/20261106T184117Z-94574/`. Known-gap probes and soak
+scenarios are outside this regression selection.
+
+Response receipts require the owning incoming-transaction handler to keep
+running. They report owner loss; they do not introduce a new incoming dispatcher
+or complete shutdown/drain policy. Broader 422, fork, transport-failure and incoming re-INVITE receipt coverage and
+complete signaling-agent migration remain.
+The new public `RespondTracked` variants require updating exhaustive matches on
+`TransactionEvent` and `TransactionCommand` in low-level consumers.
+
+The following original baseline results belong to `43421d5`; the fresh run above
+provides interoperability evidence for the later initial-call changes.
+
+### Confirmed-operation baseline
 
 ```sh
 cargo test --offline --lib --test dialog_api_09 --test dialog_operations
@@ -74,8 +110,8 @@ concurrency interleaving, a complete constructor audit or full consumer parity.
 | Persistence cutoff | Implemented and covered independently of revisions. Worker-loss/status behavior and ambiguous adapter errors need further review. |
 | Detailed restore | Implemented with unchanged pending evidence and compatibility wrappers. Broader identity/routing validation and optional-runtime capability reporting remain. |
 | Restricted recovery | `start_recovery_termination` sends a fresh BYE outside the live registry, preserving original pending evidence in checkpoints. Pending initial ACK is rejected. This is best-effort termination from known routing, not transaction/SDP replay or a general recovery controller. |
-| Initial INVITE | Existing machinery retained; owned operation/result contract and advanced early-branch control are incomplete. |
-| Incoming responses | Existing response commands/ACK controls retained. A command-queue acknowledgement is not a send receipt; detailed response receipts are missing. |
+| Initial INVITE | Owned initial operation and explicit cancellation added in the working tree, with setup tests above. Advanced early-branch control and complete consumer coverage remain. |
+| Incoming responses | Send/ACK receipts added to existing command machinery, including PRACK queuing. Incoming driver ownership and full re-INVITE/transport-failure coverage remain. |
 | Shutdown and overload | Existing protocol lifetimes remain. Managed admission cutoff, complete drain, queue limits and typed overload are not implemented. |
 | Compatibility | Raw construction and owned-copy isolation have public tests. Mixed legacy/new methods and all mutation paths still require audit. |
 
@@ -87,9 +123,9 @@ Their production worktrees are unchanged. No PR or remote publication was made.
 
 | Consumer style | Current validation | Adapted behavior / remaining boundary |
 | --- | --- | --- |
-| Durable outbound call service | 142 library tests passed, 1 ignored; all targets compile. | Confirmed INFO/OPTIONS/re-INVITE/BYE use owned operations. Late successful renegotiation cleanup is explicit application policy using its completion receipt. Interrupted snapshots stay outside the live registry and use recovery-only BYE. Initial INVITE/CANCEL and incoming replies retain existing APIs. |
-| Programmable signaling agent | 10 library + 7 contract + 34 UDP tests passed; 2 UDP entries ignored; all package targets compile. | Removed prepared requests and application CSeq reservation for managed dialogs. An independent writer commits native snapshots and merges them with business state without stale actor rollback. Native recovery uses the same cleanup API. Initial setup, unselected forks, legacy records without native metadata and incoming responses retain existing paths. |
-| Media B2BUA | 143 library tests passed; all targets compile. | Confirmed keepalive OPTIONS and teardown BYE are stack-owned. Dropping probe observation no longer aborts accepted SIP work. Existing initial call, media/SDP negotiation, response and WaitAck APIs remain. |
+| Durable outbound call service | 142 library tests passed, 1 ignored; all targets compile. | Confirmed INFO/OPTIONS/re-INVITE/BYE use owned operations. Late successful renegotiation cleanup is explicit application policy using its completion receipt. Interrupted snapshots stay outside the live registry and use recovery-only BYE. Initial INVITE/CANCEL use owned operations; abandoning call setup explicitly requests cancellation as application policy. Incoming replies await send receipts. |
+| Programmable signaling agent | 10 library + 7 contract + 34 UDP tests passed; 2 UDP entries ignored; all package targets compile. | Removed prepared requests and application CSeq reservation for managed dialogs. An independent writer commits native snapshots and merges them with business state without stale actor rollback. Native recovery uses the same cleanup API. Incoming in-dialog replies await send receipts. Initial setup, unselected forks and legacy records without native metadata retain existing paths. |
+| Media B2BUA | 143 library tests passed; all targets compile; debug binaries built offline. | Confirmed keepalive OPTIONS and teardown BYE are stack-owned. Dropping probe observation no longer aborts accepted SIP work. Initial INVITE/CANCEL and incoming responses use the new operations/receipts. Media/SDP policy, the re-INVITE bridge and UAS WaitAck termination retain their existing paths. |
 
 A graceful restart test now waits for observed SIP quiescence before shutdown;
 sending ACK alone does not prove it was processed. Interrupted restart tests keep
@@ -97,8 +133,9 @@ the conservative termination policy. Writer tests reopen the database to check
 CSeq, retained pending evidence, stale-save merging and absence of resurrection.
 
 These are working consumer adapters to the implemented experimental surface,
-not certification of the full target design. Initial owned operations, incoming
-response receipts and a general bounded shutdown API remain release work.
+not certification of the full target design. Adopting and qualifying the new
+initial operations and incoming response receipts, plus a general bounded
+shutdown API, remain release work.
 PRACK and session timers remain disabled in the outbound service and signaling
 agent. Existing compiler warnings in consumers are outside this change.
 

@@ -3,6 +3,7 @@ use super::endpoint::EndpointInnerRef;
 use super::invite_usage::{InviteReservation, InviteUsage};
 use super::key::TransactionKey;
 use super::{SipConnection, TransactionState, TransactionTimer, TransactionType};
+use crate::dialog::response_operation::{ResponseError, ResponseProducer, ResponseSubmission};
 use crate::dialog::DialogId;
 use crate::platform::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::platform::sync::Mutex;
@@ -50,6 +51,9 @@ pub type TransactionEventSender = UnboundedSender<TransactionEvent>;
 ///     TransactionEvent::Respond(response) => {
 ///         // Send response
 ///     },
+///     TransactionEvent::RespondTracked(response) => {
+///         // Tracked response; the owning transaction completes its receipt.
+///     },
 ///     TransactionEvent::Terminate(key) => {
 ///         // Clean up transaction
 ///     }
@@ -60,6 +64,7 @@ pub enum TransactionEvent {
     Received(SipMessage, Option<SipConnection>),
     Timer(TransactionTimer),
     Respond(Response),
+    RespondTracked(ResponseSubmission),
     Terminate(TransactionKey),
 }
 
@@ -180,6 +185,7 @@ pub struct Transaction {
     pub(crate) dialog_route_set: Option<Vec<crate::sip::Route>>,
     successful_acks: AckCache,
     pub(crate) operation: Option<Arc<crate::dialog::operation::OperationTrace>>,
+    response_acks: Vec<ResponseProducer>,
     response_origin: crate::dialog::operation::ResponseOrigin,
     local_responses: Vec<Response>,
     /// Defer the first successful ACK until an application supplies its body.
@@ -240,6 +246,7 @@ impl Transaction {
             last_ack: None,
             dialog_route_set: None,
             operation: None,
+            response_acks: Vec::new(),
             response_origin: crate::dialog::operation::ResponseOrigin::Unknown,
             local_responses: Vec::new(),
             successful_acks: AckCache::new(),
@@ -582,6 +589,38 @@ impl Transaction {
     /// is acceptable. Prefer the `TransactionEvent::Respond` channel for
     /// cancellation-aware integration.
     pub async fn respond(&mut self, response: Response) -> Result<()> {
+        self.respond_submission(ResponseSubmission::untracked(response))
+            .await
+    }
+
+    /// Drive a tracked response from a custom transaction-user loop without
+    /// discarding its send/ACK receipt. Like `respond`, this must be driven by
+    /// the owning task rather than cancelled during a transport or storage wait.
+    pub async fn respond_submission(&mut self, submission: ResponseSubmission) -> Result<()> {
+        let producer = submission.producer.clone();
+        if let Some(producer) = &producer {
+            producer.trace().bind(&self.original, &submission.response);
+        }
+        let result = self.respond_submission_inner(submission).await;
+        if let (Some(producer), Err(error)) = (&producer, &result) {
+            let persistence = self
+                .persistence_dialog
+                .lock()
+                .upgrade()
+                .and_then(|dialog| dialog.persistence.lock().clone())
+                .and_then(|runtime| runtime.status.lock().failure_kind.clone());
+            let error = persistence
+                .map(ResponseError::Persistence)
+                .unwrap_or_else(|| ResponseError::Protocol(error.to_string()));
+            producer.trace().complete(Err(error.clone()));
+            if !producer.trace().transport_accepted() {
+                producer.trace().acknowledge(Err(error));
+            }
+        }
+        result
+    }
+
+    async fn respond_submission_inner(&mut self, submission: ResponseSubmission) -> Result<()> {
         self.check_persistence()?;
         match self.transaction_type {
             TransactionType::ServerInvite | TransactionType::ServerNonInvite => {}
@@ -594,8 +633,22 @@ impl Transaction {
         }
 
         let reliable = self.reliable_provisional.lock().clone();
-        let response = if let Some(server) = &reliable {
-            match server.prepare(response) {
+        if submission.producer.is_some()
+            && matches!(
+                self.state,
+                TransactionState::Accepted
+                    | TransactionState::Completed
+                    | TransactionState::Confirmed
+                    | TransactionState::Terminated
+            )
+        {
+            return Err(Error::TransactionError(
+                "a final response was already sent".into(),
+                self.key.clone(),
+            ));
+        }
+        let submission = if let Some(server) = &reliable {
+            match server.prepare_submission(submission) {
                 Ok(Some(response)) => response,
                 Ok(None) => return Ok(()),
                 Err(e) => {
@@ -604,8 +657,9 @@ impl Transaction {
                 }
             }
         } else {
-            response
+            submission
         };
+        let ResponseSubmission { response, producer } = submission;
 
         let session_timer = self.session_timer.lock().clone();
         let mut response = response;
@@ -652,7 +706,10 @@ impl Transaction {
         } else {
             response.to_owned().into()
         };
-        if new_state != TransactionState::Trying && new_state != TransactionState::Proceeding {
+        let final_response =
+            new_state != TransactionState::Trying && new_state != TransactionState::Proceeding;
+        let mut checkpoint_committed = false;
+        if final_response {
             let dialog = self.persistence_dialog.lock().upgrade();
             if let Some(dialog) = dialog {
                 dialog
@@ -661,7 +718,13 @@ impl Transaction {
                         Some(response.clone()),
                     )
                     .await?;
+                checkpoint_committed = dialog.persistence.lock().is_some();
             }
+        }
+        if let (Some(producer), SipMessage::Response(response)) = (&producer, &response) {
+            producer
+                .trace()
+                .prepared(response.clone(), checkpoint_committed);
         }
         trace!(key = %self.key, response = %response, "responding");
 
@@ -696,7 +759,20 @@ impl Transaction {
         let mut guard = AckRouteGuard(
             ack_route.map(|route| (self.endpoint_inner.clone(), route, self.key.clone())),
         );
-        connection.send(response, self.destination.as_ref()).await?;
+        if let Err(error) = connection.send(response, self.destination.as_ref()).await {
+            if let Some(producer) = &producer {
+                let error = ResponseError::Transport(error.to_string());
+                producer.trace().complete(Err(error.clone()));
+                producer.trace().acknowledge(Err(error));
+            }
+            return Err(error);
+        }
+        if let Some(producer) = &producer {
+            producer.trace().transported();
+            if final_response && self.original.method == Method::Invite {
+                self.response_acks.push(producer.clone());
+            }
+        }
         let initial_dialog = self
             .initial_dialog
             .lock()
@@ -708,6 +784,9 @@ impl Transaction {
                     resp,
                     crate::dialog::lifecycle::LifecycleTime::now(),
                 );
+            }
+            if producer.is_some() && reliable.is_none() {
+                dialog.initial_response_sent(resp);
             }
         }
         guard.0 = None;
@@ -724,6 +803,7 @@ impl Transaction {
         if let (Some(server), Some(response)) = (reliable, self.last_response.as_ref()) {
             server.sent(response);
         }
+        let mut completion_committed = false;
         if final_response {
             let dialog = self.persistence_dialog.lock().upgrade();
             if let Some(dialog) = dialog {
@@ -733,7 +813,11 @@ impl Transaction {
                         None,
                     )
                     .await?;
+                completion_committed = dialog.persistence.lock().is_some();
             }
+        }
+        if let Some(producer) = &producer {
+            producer.trace().complete(Ok(completion_committed));
         }
         Ok(())
     }
@@ -1141,6 +1225,10 @@ impl Transaction {
                 self.respond(response).await.ok();
                 None
             }
+            TransactionEvent::RespondTracked(submission) => {
+                self.respond_submission(submission).await.ok();
+                None
+            }
             TransactionEvent::Terminate(key) => {
                 debug!(%key, "received terminate event");
                 self.invite_reservation.lock().take();
@@ -1344,6 +1432,9 @@ impl Transaction {
                     // transaction. Retransmitted ACKs and late INVITE
                     // retransmissions are absorbed below the TU by
                     // `finished_transactions`.
+                    for producer in self.response_acks.drain(..) {
+                        producer.trace().acknowledge(Ok(req.clone()));
+                    }
                     self.transition(TransactionState::Terminated).ok();
                     return Some(req.into());
                 }
@@ -1366,6 +1457,9 @@ impl Transaction {
                         "ignoring ACK with a CSeq that does not match the INVITE"
                     );
                     return None;
+                }
+                for producer in self.response_acks.drain(..) {
+                    producer.trace().acknowledge(Ok(req.clone()));
                 }
                 self.transition(TransactionState::Confirmed).ok();
                 return Some(req.into());
@@ -1697,6 +1791,9 @@ impl Transaction {
                 } else if let TransactionTimer::TimerD(_) = timer {
                     self.transition(TransactionState::Terminated)?;
                 } else if let TransactionTimer::TimerK(_) = timer {
+                    for producer in self.response_acks.drain(..) {
+                        producer.trace().acknowledge(Err(ResponseError::AckTimeout));
+                    }
                     self.transition(TransactionState::Terminated)?;
                 }
             }
@@ -1718,6 +1815,9 @@ impl Transaction {
                 match (&self.transaction_type, &timer) {
                     (TransactionType::ServerInvite, TransactionTimer::TimerL(_))
                     | (TransactionType::ClientInvite, TransactionTimer::TimerM(_)) => {
+                        for producer in self.response_acks.drain(..) {
+                            producer.trace().acknowledge(Err(ResponseError::AckTimeout));
+                        }
                         self.transition(TransactionState::Terminated)?;
                     }
                     (TransactionType::ServerInvite, TransactionTimer::TimerG(key, duration)) => {

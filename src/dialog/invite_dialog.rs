@@ -133,6 +133,50 @@ impl InviteDialog {
 
     // ── UAS (Server) semantics ────────────────────────────────────────────
 
+    /// Submit a response to the original incoming INVITE. The owning dialog
+    /// handler must remain running. Dropping the receipt does not cancel the
+    /// command; its send and matching ACK can be observed independently.
+    pub fn start_response(
+        &self,
+        status: StatusCode,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+    ) -> core::result::Result<
+        super::response_operation::ResponseReceipt,
+        super::response_operation::ResponseError,
+    > {
+        use super::response_operation::{ResponseError, ResponseReceipt, ResponseSubmission};
+        if self.role() != TransactionRole::Server {
+            return Err(ResponseError::Protocol(
+                "only an incoming INVITE can be answered".into(),
+            ));
+        }
+        if !self.inner.can_cancel() {
+            return Err(ResponseError::Protocol(
+                "initial INVITE no longer accepts responses".into(),
+            ));
+        }
+        let (receipt, producer) = ResponseReceipt::pair();
+        let response = self
+            .inner
+            .make_response(&self.initial_request(), status, headers, body);
+        self.inner
+            .initial_responses
+            .submit(&response.status_code.clone(), || {
+                self.inner
+                    .tu_sender
+                    .send(
+                        ResponseSubmission {
+                            response,
+                            producer: Some(producer),
+                        }
+                        .event(),
+                    )
+                    .map_err(|_| ResponseError::Closed)
+            })?;
+        Ok(receipt)
+    }
+
     /// Send `180 Ringing` (or `183 Session Progress` when a body is given).
     /// No-op for UAC dialogs.
     pub fn ringing(&self, headers: Option<Vec<Header>>, body: Option<Vec<u8>>) -> Result<()> {
@@ -238,6 +282,22 @@ impl InviteDialog {
 
     // ── UAC (Client) semantics ────────────────────────────────────────────
 
+    /// Admit cancellation of an initial INVITE created with
+    /// `DialogLayer::start_invite`. The returned receipt observes CANCEL
+    /// separately from the INVITE, which may still complete successfully.
+    pub fn start_cancel(&self) -> Result<super::initial_operation::CancelOperation> {
+        let control = self.inner.initial_operation.lock().upgrade();
+        if let Some(control) = control {
+            return Ok(control.cancel());
+        }
+        if self.inner.is_confirmed() || self.inner.is_terminated() {
+            return Ok(super::initial_operation::CancelOperation::already_final());
+        }
+        Err(crate::Error::Error(
+            "initial cancellation requires an INVITE admitted through start_invite".into(),
+        ))
+    }
+
     /// Send a BYE request to terminate the dialog.
     /// No-op for UAS dialogs (which terminate via `hangup_with_headers`).
     pub async fn hangup(&self) -> Result<()> {
@@ -280,6 +340,15 @@ impl InviteDialog {
     /// Once a final response arrived there is nothing to cancel: `Ok(())`.
     /// A UAS cannot send CANCEL: an error; end the INVITE with `reject()`.
     pub async fn cancel(&self) -> Result<()> {
+        let control = self.inner.initial_operation.lock().upgrade();
+        if let Some(control) = control {
+            return control
+                .cancel()
+                .wait()
+                .await
+                .signaling_result()
+                .map_err(|error| crate::Error::Error(error.to_string()));
+        }
         if self.role() != TransactionRole::Client {
             return Err(crate::Error::DialogError(
                 "cancel is a UAC operation; use reject()".to_string(),
@@ -419,6 +488,20 @@ impl InviteDialog {
             self.inner.lifecycle.lock().sender.is_some() || self.inner.persistence.lock().is_some(),
         );
         let mut timer_retries = 0;
+        let initial_control = self.inner.initial_operation.lock().upgrade();
+        if let Some(control) = &initial_control {
+            if !control.begin_attempt() {
+                control.suppressed.store(true, Ordering::SeqCst);
+                control
+                    .trace
+                    .failed(super::operation::OperationError::CancelledBeforeSend);
+                self.inner.transition(DialogState::Terminated(
+                    self.id(),
+                    TerminatedReason::UacCancel,
+                ));
+                return Ok((self.id(), None));
+            }
+        }
         tx.send().await?;
         // Record the flow the INVITE actually went out on, so later
         // in-dialog requests (BYE / re-INVITE / INFO) reuse it instead of
@@ -435,6 +518,9 @@ impl InviteDialog {
             let mut timer_result = Ok(());
             let msg = tx
                 .receive_with_response_observer(|resp, received_at| {
+                    if let Some(control) = &initial_control {
+                        control.observe_response(resp);
+                    }
                     let peer_uuid = resp.session_id_header().and_then(|s| s.local_uuid());
                     self.inner.observe_peer_session_uuid(peer_uuid);
                     if resp.status_code.kind() == StatusCodeKind::Successful {
@@ -475,7 +561,6 @@ impl InviteDialog {
                 SipMessage::Request(_) => {}
                 SipMessage::Response(resp) => {
                     let status = resp.status_code.clone();
-
                     if status == StatusCode::Trying {
                         self.inner.transition(DialogState::Trying(self.id()));
                         self.send_deferred_cancel();
@@ -516,6 +601,7 @@ impl InviteDialog {
                             break;
                         }
                         if let Some(credential) = &self.inner.credential {
+                            let challenge = resp.clone();
                             *tx = handle_client_authenticate(
                                 self.inner.increment_local_seq(),
                                 tx,
@@ -523,6 +609,17 @@ impl InviteDialog {
                                 credential,
                             )
                             .await?;
+                            if initial_control
+                                .as_ref()
+                                .is_some_and(|control| !control.begin_attempt())
+                            {
+                                final_response = Some(challenge);
+                                self.inner.transition(DialogState::Terminated(
+                                    self.id(),
+                                    TerminatedReason::UacCancel,
+                                ));
+                                break;
+                            }
                             self.inner.reserve_invite(tx)?;
                             self.inner.bind_persistence(tx);
                             tx.track_receipt_times(
@@ -556,6 +653,17 @@ impl InviteDialog {
                                 timer.retry(&self.inner, tx, &resp, &mut timer_retries)?
                             {
                                 *tx = next;
+                                if initial_control
+                                    .as_ref()
+                                    .is_some_and(|control| !control.begin_attempt())
+                                {
+                                    final_response = Some(resp);
+                                    self.inner.transition(DialogState::Terminated(
+                                        self.id(),
+                                        TerminatedReason::UacCancel,
+                                    ));
+                                    break;
+                                }
                                 self.inner.reserve_invite(tx)?;
                                 self.inner.update_remote_tag("")?;
                                 *self.inner.initial_request.lock() = tx.original.clone();
@@ -587,7 +695,8 @@ impl InviteDialog {
                         _ if resp.status_code.kind() == StatusCodeKind::Successful => {
                             // Already established before the ACK. Never confirm
                             // again: an incoming BYE may have terminated it.
-                            if cancelled {
+                            if cancelled && self.inner.initial_operation.lock().upgrade().is_none()
+                            {
                                 self.bye_2xx_of_cancelled(resp);
                             }
                         }

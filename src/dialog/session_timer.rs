@@ -562,6 +562,7 @@ impl SessionTimer {
         next.destination = tx.destination.clone();
         next.defer_success_ack = tx.defer_success_ack;
         next.force_success_ack = tx.force_success_ack;
+        next.operation = tx.operation.clone();
         // A 422 retry is a new transaction, but belongs to the same durable
         // dialog and must retain receipt timing for its initial acceptance.
         inner.bind_persistence(&next);

@@ -155,7 +155,20 @@ pub(crate) struct OperationTrace {
     cancellation: Option<CancellationToken>,
 }
 impl OperationTrace {
-    fn new(id: OperationId, cancellation: Option<CancellationToken>) -> Arc<Self> {
+    pub(crate) fn admitted(dialog: &Arc<DialogInner>) -> Arc<Self> {
+        let _state = dialog.state.lock();
+        let mut lifecycle = dialog.lifecycle.lock();
+        lifecycle.operations += 1;
+        lifecycle.revision += 1;
+        Self::new(
+            OperationId {
+                dialog: dialog.id.lock().clone(),
+                sequence: lifecycle.revision,
+            },
+            None,
+        )
+    }
+    pub(crate) fn new(id: OperationId, cancellation: Option<CancellationToken>) -> Arc<Self> {
         Arc::new(Self {
             id,
             state: Mutex::new(TraceState {
@@ -221,8 +234,12 @@ impl OperationTrace {
             return;
         }
         if origin != ResponseOrigin::Local
-            && !DialogId::try_from((response, TransactionRole::Client))
-                .is_ok_and(|id| id == self.id.dialog)
+            && !DialogId::try_from((response, TransactionRole::Client)).is_ok_and(|id| {
+                id == self.id.dialog
+                    || (self.id.dialog.remote_tag.is_empty()
+                        && id.call_id == self.id.dialog.call_id
+                        && id.local_tag == self.id.dialog.local_tag)
+            })
         {
             return;
         }
@@ -236,7 +253,11 @@ impl OperationTrace {
             a.origin = Some(origin);
         });
     }
-    fn complete(&self, dialog: &Arc<DialogInner>, result: crate::Result<Option<Response>>) {
+    pub(crate) fn complete(
+        &self,
+        dialog: &Arc<DialogInner>,
+        result: crate::Result<Option<Response>>,
+    ) {
         let dialog_state = dialog.state.lock().clone();
         let failure = dialog
             .persistence
@@ -278,7 +299,7 @@ impl OperationTrace {
 #[derive(Clone)]
 #[must_use]
 pub struct DialogOperation {
-    trace: Arc<OperationTrace>,
+    pub(crate) trace: Arc<OperationTrace>,
 }
 impl DialogOperation {
     pub fn id(&self) -> &OperationId {
@@ -532,7 +553,7 @@ impl DialogInner {
         let previous = self.operation_tail.lock().replace(done.clone());
         SendOrder { previous, done }
     }
-    fn finish_owned_operation(&self) {
+    pub(crate) fn finish_owned_operation(&self) {
         let _state = self.state.lock();
         let mut lifecycle = self.lifecycle.lock();
         lifecycle.operations -= 1;

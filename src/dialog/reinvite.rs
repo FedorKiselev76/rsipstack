@@ -45,8 +45,7 @@
 //! # Ok(()) }
 //! ```
 use super::dialog::{
-    DialogInner, DialogState, InviteAck, TransactionCommand, TransactionCommandReceiver,
-    TransactionHandle,
+    DialogInner, DialogState, InviteAck, TransactionCommandReceiver, TransactionHandle,
 };
 use super::invite_dialog::InviteDialog;
 use super::DialogId;
@@ -161,6 +160,7 @@ impl InviteDialog {
 }
 
 pub(super) struct HandleControl {
+    pub(super) responses: super::response_operation::ResponseAdmission,
     pub(super) cancellation: CancellationToken,
     pub(super) observed: AtomicBool,
     pub(super) finished: CancellationToken,
@@ -178,6 +178,7 @@ impl core::fmt::Debug for HandleControl {
 impl Default for HandleControl {
     fn default() -> Self {
         Self {
+            responses: Default::default(),
             cancellation: CancellationToken::new(),
             observed: AtomicBool::new(false),
             finished: CancellationToken::new(),
@@ -385,14 +386,10 @@ impl DialogInner {
                 select3(command, event, &mut deadline).await
             };
             match selected {
-                Which3::A(Some(TransactionCommand::Respond {
-                    status,
-                    headers,
-                    body,
-                })) => {
-                    let response = self.make_response(&tx.original, status, headers, body);
+                Which3::A(Some(command)) => {
+                    let response = command.submission(self, &tx.original);
                     let refresh = Self::accepts_target_refresh(&tx.original.method, &response);
-                    tx.respond(response).await?;
+                    tx.respond_submission(response).await?;
                     if refresh && tx.reliable_provisional.lock().is_none() {
                         if let Some(target) = &target {
                             self.accept_target_refresh(cseq, target);

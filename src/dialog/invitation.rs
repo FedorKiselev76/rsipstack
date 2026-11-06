@@ -777,7 +777,45 @@ impl DialogLayer {
         opt: InviteOption,
         state_sender: DialogStateSender,
     ) -> Result<(InviteDialog, crate::platform::JoinHandle<InviteAsyncResult>)> {
-        let (dialog, tx) = self.create_client_invite_dialog(opt, state_sender)?;
+        let (dialog, task, _) = self.spawn_initial_invite(opt, state_sender, false)?;
+        Ok((dialog, task))
+    }
+
+    /// Admit an initial INVITE owned by the stack. Dropping either observer does
+    /// not cancel it; use the returned operation's explicit cancellation method.
+    /// `wait()` preserves the received final response even if ACK/storage fails.
+    pub fn start_invite(
+        self: &Arc<Self>,
+        opt: InviteOption,
+        state_sender: DialogStateSender,
+    ) -> Result<(
+        InviteDialog,
+        super::initial_operation::InitialInviteOperation,
+    )> {
+        let (dialog, _driver, operation) = self.spawn_initial_invite(opt, state_sender, true)?;
+        Ok((dialog, operation.expect("owned INVITE has an observer")))
+    }
+
+    fn spawn_initial_invite(
+        self: &Arc<Self>,
+        opt: InviteOption,
+        state_sender: DialogStateSender,
+        owned: bool,
+    ) -> Result<(
+        InviteDialog,
+        crate::platform::JoinHandle<InviteAsyncResult>,
+        Option<super::initial_operation::InitialInviteOperation>,
+    )> {
+        let (dialog, mut tx) = self.create_client_invite_dialog(opt, state_sender)?;
+        let control = owned.then(|| super::initial_operation::InitialControl::new(dialog.clone()));
+        if let Some(control) = &control {
+            *dialog.inner.initial_operation.lock() = Arc::downgrade(control);
+            tx.operation = Some(control.trace.clone());
+            tx.force_success_ack = true;
+        }
+        let operation = control
+            .as_ref()
+            .map(|control| super::initial_operation::InitialInviteOperation::new(control.clone()));
         let id0 = dialog.id();
 
         // 1) register early key (so in-dialog requests can be matched)
@@ -799,21 +837,56 @@ impl DialogLayer {
         };
 
         // 2) run invite in background, keep registry updated like do_invite()
+        let owned_guard = control
+            .as_ref()
+            .map(|c| super::initial_operation::InitialDriverGuard(c.clone()));
         let handle = crate::platform::spawn_with_result(async move {
+            let _owned_guard = owned_guard;
             guard.started = true;
             let invite_tx = guard
                 .invite_tx
                 .as_mut()
                 .expect("transaction should be available");
-            let r = dialog_clone
-                .process_invite_with_registration(invite_tx, |new_id| {
-                    inner.dialogs.with_mut(|dialogs| {
-                        dialogs.remove(&id0);
-                        dialogs.insert(new_id.clone(), Dialog::Invite(dialog_clone.clone()));
-                    });
-                })
-                .boxed()
-                .await;
+            let r = if let Some(control) = &control {
+                if dialog_clone
+                    .inner
+                    .cancel_requested
+                    .load(core::sync::atomic::Ordering::SeqCst)
+                {
+                    control
+                        .suppressed
+                        .store(true, core::sync::atomic::Ordering::SeqCst);
+                    control
+                        .trace
+                        .failed(super::operation::OperationError::CancelledBeforeSend);
+                    dialog_clone.inner.transition(DialogState::Terminated(
+                        dialog_clone.id(),
+                        TerminatedReason::UacCancel,
+                    ));
+                    Ok((dialog_clone.id(), None))
+                } else {
+                    dialog_clone
+                        .process_invite_with_registration(invite_tx, |new_id| {
+                            inner.dialogs.with_mut(|dialogs| {
+                                dialogs.remove(&id0);
+                                dialogs
+                                    .insert(new_id.clone(), Dialog::Invite(dialog_clone.clone()));
+                            });
+                        })
+                        .boxed()
+                        .await
+                }
+            } else {
+                dialog_clone
+                    .process_invite_with_registration(invite_tx, |new_id| {
+                        inner.dialogs.with_mut(|dialogs| {
+                            dialogs.remove(&id0);
+                            dialogs.insert(new_id.clone(), Dialog::Invite(dialog_clone.clone()));
+                        });
+                    })
+                    .boxed()
+                    .await
+            };
             guard.dialog = None;
             let mut tx = guard
                 .invite_tx
@@ -852,15 +925,55 @@ impl DialogLayer {
                             }
                             debug!(id = %confirmed_id, "accepted transaction drained (Timer M expired)");
                         });
+                    } else {
+                        // Release an unsent INVITE reservation before recording
+                        // completion, including cancellation before first poll.
+                        drop(tx);
                     }
                 }
-                Err(e) => debug!(%id0, error = %e, "async invite failed"),
+                Err(e) => {
+                    debug!(%id0, error = %e, "async invite failed");
+                    drop(tx);
+                }
             }
 
+            if let Some(control) = &control {
+                let mut result = match &r {
+                    Ok((_, response)) => Ok(response.clone()),
+                    Err(error) => Err(crate::Error::Error(error.to_string())),
+                };
+                // The INVITE drainer already owns tx, so repeated 2xx are ACKed
+                // while termination of the cancelled session is in progress.
+                if dialog_clone
+                    .inner
+                    .cancel_requested
+                    .load(core::sync::atomic::Ordering::SeqCst)
+                {
+                    if let Ok((_, Some(response))) = &r {
+                        if response.status_code.kind() == crate::sip::StatusCodeKind::Successful {
+                            if let Err(error) = dialog_clone.bye_2xx_after_cancel(response).await {
+                                result = Err(error);
+                            }
+                        }
+                    }
+                }
+                control.release_operation();
+                let saved = dialog_clone
+                    .inner
+                    .checkpoint(
+                        super::persistence::DialogCheckpointReason::SignalingCompleted,
+                        None,
+                    )
+                    .await;
+                control
+                    .trace
+                    .complete(&dialog_clone.inner, saved.and(result));
+                control.finished.cancel();
+            }
             r
         });
 
-        Ok((dialog, handle))
+        Ok((dialog, handle, operation))
     }
 
     pub fn create_client_invite_dialog(

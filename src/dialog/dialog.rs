@@ -34,11 +34,46 @@ pub type TransactionCommandSender = crate::platform::BoundedSender<TransactionCo
 pub type TransactionCommandReceiver = crate::platform::BoundedReceiver<TransactionCommand>;
 #[derive(Debug)]
 pub enum TransactionCommand {
+    RespondTracked(super::response_operation::ResponseCommand),
     Respond {
         status: StatusCode,
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     },
+}
+
+impl TransactionCommand {
+    /// Inspect a queued response's status without losing its completion receipt.
+    pub fn status(&self) -> &StatusCode {
+        match self {
+            Self::Respond { status, .. } => status,
+            Self::RespondTracked(command) => &command.status,
+        }
+    }
+
+    pub(crate) fn submission(
+        self,
+        inner: &DialogInner,
+        request: &Request,
+    ) -> super::response_operation::ResponseSubmission {
+        use super::response_operation::ResponseSubmission;
+        match self {
+            Self::Respond {
+                status,
+                headers,
+                body,
+            } => ResponseSubmission::untracked(inner.make_response(request, status, headers, body)),
+            Self::RespondTracked(command) => ResponseSubmission {
+                response: inner.make_response(
+                    request,
+                    command.status,
+                    command.headers,
+                    command.body,
+                ),
+                producer: Some(command.producer),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +92,34 @@ impl TransactionHandle {
             },
             rx,
         )
+    }
+
+    /// Admit a response without equating queue acceptance with transmission.
+    pub fn start_response(
+        &self,
+        status: StatusCode,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+    ) -> core::result::Result<
+        super::response_operation::ResponseReceipt,
+        super::response_operation::ResponseError,
+    > {
+        use super::response_operation::{ResponseCommand, ResponseError, ResponseReceipt};
+        let (receipt, producer) = ResponseReceipt::pair();
+        self.control.responses.submit(&status.clone(), || {
+            self.sender
+                .try_send(TransactionCommand::RespondTracked(ResponseCommand {
+                    status,
+                    headers,
+                    body,
+                    producer,
+                }))
+                .map_err(|e| match e {
+                    mpsc::error::TrySendError::Full(_) => ResponseError::Overloaded,
+                    mpsc::error::TrySendError::Closed(_) => ResponseError::Closed,
+                })
+        })?;
+        Ok(receipt)
     }
 
     pub async fn reply(
@@ -344,6 +407,9 @@ pub struct DialogInner {
     pub(crate) lifecycle: Mutex<super::lifecycle::LifecycleState>,
     pub(crate) persistence: Mutex<Option<Arc<super::persistence::PersistenceRuntime>>>,
     pub(super) owned_state: bool,
+    pub(super) initial_operation:
+        Mutex<alloc::sync::Weak<super::initial_operation::InitialControl>>,
+    pub(super) initial_responses: super::response_operation::ResponseAdmission,
     pub(super) interrupted: Option<super::snapshot::DialogPendingState>,
     pub(super) operation_tail: Mutex<Option<CancellationToken>>,
     pub(crate) persistence_owner: Mutex<alloc::sync::Weak<DialogInner>>,
@@ -577,6 +643,8 @@ impl DialogInner {
             state_sender,
             persistence: Mutex::new(None),
             owned_state: false,
+            initial_operation: Mutex::new(alloc::sync::Weak::new()),
+            initial_responses: Default::default(),
             interrupted: None,
             operation_tail: Mutex::new(None),
             persistence_owner: Mutex::new(alloc::sync::Weak::new()),
@@ -2394,6 +2462,8 @@ impl DialogInner {
             state_sender,
             persistence: Mutex::new(None),
             owned_state: false,
+            initial_operation: Mutex::new(alloc::sync::Weak::new()),
+            initial_responses: Default::default(),
             interrupted: termination_only.then(|| snapshot.runtime.pending.clone()),
             operation_tail: Mutex::new(None),
             persistence_owner: Mutex::new(alloc::sync::Weak::new()),
@@ -2696,13 +2766,9 @@ impl DialogInner {
                 select3(command, event, &mut deadline).await
             };
             match selected {
-                Which3::A(Some(TransactionCommand::Respond {
-                    status,
-                    headers,
-                    body,
-                })) => {
-                    let response = self.make_response(&tx.original, status, headers, body);
-                    tx.respond(response).await?;
+                Which3::A(Some(command)) => {
+                    let response = command.submission(self, &tx.original);
+                    tx.respond_submission(response).await?;
                 }
                 Which3::A(None) => {
                     commands_closed = true;
@@ -2780,33 +2846,23 @@ impl DialogInner {
         let timeout_duration = self.endpoint_inner.option.t1x64;
         let result = crate::platform::timeout(timeout_duration, async {
             while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    TransactionCommand::Respond {
-                        status,
-                        headers,
-                        body,
-                    } => {
-                        let is_final = status.kind() != StatusCodeKind::Provisional;
-                        let response = self.make_response(&tx.original, status, headers, body);
-                        let accepts_refresh =
-                            Self::accepts_target_refresh(&tx.original.method, &response);
-                        tx.respond(response).await?;
-
-                        // Commit only once the accepting response was sent.
-                        // An error (including a later 488 after reliable 183)
-                        // never rolls back an already accepted refresh.
-                        // Non-INVITE respond() can terminate the transaction
-                        // and move last_response into the finished cache.
-                        if let Some(target) = &target {
-                            if accepts_refresh {
-                                self.accept_target_refresh(cseq, target);
-                            }
-                        }
-
-                        if is_final {
-                            return Ok(());
-                        }
+                let response = cmd.submission(self, &tx.original);
+                let is_final = response.status_code.kind() != StatusCodeKind::Provisional;
+                let accepts_refresh = Self::accepts_target_refresh(&tx.original.method, &response);
+                tx.respond_submission(response).await?;
+                // Commit only once the accepting response was sent.
+                // An error (including a later 488 after reliable 183)
+                // never rolls back an already accepted refresh.
+                // Non-INVITE respond() can terminate the transaction
+                // and move last_response into the finished cache.
+                if let Some(target) = &target {
+                    if accepts_refresh {
+                        self.accept_target_refresh(cseq, target);
                     }
+                }
+
+                if is_final {
+                    return Ok(());
                 }
             }
             Err(crate::Error::TransactionError(

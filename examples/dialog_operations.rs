@@ -2,8 +2,8 @@
 //! `cargo run --example dialog_operations`
 //!
 //! This is a signaling demonstration, not an interoperability or media test.
-//! Initial establishment deliberately uses the existing do_invite_async API;
-//! only confirmed-dialog commands use the experimental owned operation API.
+//! Initial establishment and confirmed-dialog commands use the experimental
+//! owned operation API.
 //! Persistence, PRACK and session timers are disabled.
 
 use rsipstack::{
@@ -74,7 +74,7 @@ async fn main() -> Result {
     let peer_task = tokio::spawn(run_peer(peer, endpoint.inner.clone(), stop.clone()));
     let (states, _events) = layer.new_dialog_state_channel();
 
-    let (dialog, initial) = layer.do_invite_async(
+    let (dialog, initial) = layer.start_invite(
         InviteOption {
             caller: format!("sip:caller@{local}").try_into()?,
             callee: target.try_into()?,
@@ -85,9 +85,12 @@ async fn main() -> Result {
         },
         states,
     )?;
-    let (_, response) = tokio::time::timeout(Duration::from_secs(3), initial).await???;
-    assert_eq!(response.map(|r| r.status_code), Some(StatusCode::OK));
-    println!("Initial INVITE: established through the existing API");
+    let completed = observe("Initial INVITE", initial.operation()).await?;
+    assert_eq!(
+        completed.response().map(|r| r.status_code.clone()),
+        Some(StatusCode::OK)
+    );
+    println!("Initial INVITE: established through an owned operation");
 
     let info = observe("INFO", dialog.start_request(Method::Info, None, None)?).await?;
     assert_eq!(
