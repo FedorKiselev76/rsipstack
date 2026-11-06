@@ -5,10 +5,10 @@ It is an integration checkout, not a replacement for the individual PR branches.
 
 | PR | Change | Integrated head |
 | --- | --- | --- |
-| #239 | Established-dialog re-INVITE bridge | `7e28397` |
-| #240 | Opt-in PRACK / 100rel | `dee17a6` |
-| #241 | Opt-in RFC 4028 session timers | `9255247` |
-| #242 | Separate session soak tests | `f92dfce` |
+| #239 | Established-dialog re-INVITE bridge | `b396c8f` |
+| #240 | Opt-in PRACK / 100rel | `c6a2872` |
+| #241 | Opt-in RFC 4028 session timers | `74d8de1` |
+| #242 | Separate session soak tests | `abd91ff` |
 | #245 | Consistent snapshots and snapshot builder | `84fa906` |
 | #244 | Opt-in persistence checkpoints | `1d2d083` |
 
@@ -29,8 +29,9 @@ persistence:
 - An automatically answered bodyless UPDATE records a pending negotiation before
   its response and commits the refreshed remote target after completion.
 
-Both changes are local integration fixes. They still need to be carried into the
-appropriate PR when its branch is updated against its prerequisites.
+Both changes are included in PR #241 through commit `74d8de1`. The timer PR
+now depends on #240 and #244; #244 depends on #245. The snapshot and persistence
+PRs remain independent of the optional bridge, PRACK and session-timer features.
 
 ## Reproduce validation
 

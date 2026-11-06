@@ -106,9 +106,9 @@ impl Sipp {
             scenario,
             "duplicate_200"
                 | "prack_lost_response"
-                | "prack_uas_retransmit"
                 | "bridge_offerless_peer"
                 | "application_lost_bye_response"
+                | "prack_uas_retransmit"
         ) {
             vec!["-nr"]
         } else {

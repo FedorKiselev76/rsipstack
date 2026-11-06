@@ -26,11 +26,11 @@ bash scripts/interop/run.sh all                       # all 208; includes 2 know
 bash scripts/interop/run.sh pjsip                     # 76 PJSUA regression tests
 bash scripts/interop/run.sh pjsip mid_dialog          # 36 mid-dialog PJSUA cases
 bash scripts/interop/run.sh sipp                      # 110 SIPp tests, including known gaps
+bash scripts/interop/run.sh proxy                     # 11 standalone proxy cases
+bash scripts/interop/run.sh b2bua                     # 11 linked two-dialog B2BUA cases
 bash scripts/interop/run.sh sipp prack                # all 27 PRACK cases
 bash scripts/interop/run.sh regression prack          # 27 passing PRACK regression cases
 bash scripts/interop/run.sh faults                    # 27 UDP loss/delay/race cases
-bash scripts/interop/run.sh proxy                     # 11 standalone proxy cases
-bash scripts/interop/run.sh b2bua                     # 11 linked two-dialog B2BUA cases
 bash scripts/interop/run.sh known-gaps                # reproduce documented failures
 bash scripts/interop/run.sh pjsip udp_uac_peer_bye     # one test
 bash scripts/interop/run.sh sipp wrong_tag_bye         # UDP and TCP
@@ -102,8 +102,8 @@ See [COVERAGE.md](COVERAGE.md) for the complete matrix, reproducible known gaps,
 and the features this suite does not exercise. The default (`all`) and `sipp`
 include known-gap probes and currently **return nonzero**. `regression`
 explicitly reports and excludes them; it does not change their assertions.
-The documented counts describe this integration of the submitted PRs on upstream
-`895d443`; results can differ on other revisions or with local changes.
+The documented counts describe this PR stack on upstream `895d443`; results can differ when
+run against another revision or with uncommitted application changes.
 
 PJSUA checks calls in both directions, UDP loss/retransmission, hold/resume and UPDATE initiated by
 both peers, DTMF INFO in both directions, MESSAGE delivery, OPTIONS rejection,
@@ -120,7 +120,7 @@ may send RTP to loopback discard port 9. No test asserts media delivery or
 quality. RTP/audio quality, scale and downstream application
 behavior (such as CDR/billing) require separate tests.
 
-SIPp's repeated-200, repeated-183, lost-PRACK-response, bridge offerless and
+SIPp's repeated-200, repeated-183, lost-PRACK-response, bridge offerless, and
 application lost-BYE-response cases use `-nr` so its UDP duplicate
 detector does not consume the repeated request before the explicit XML receive
 step. The peer still has to receive the real retransmission from rsipstack.
@@ -223,7 +223,7 @@ crash recovery remain outside this initial matrix.
 ## Controlled UDP faults and replay
 
 `bash scripts/interop/run.sh faults` selects only the 27 fault scenarios.
-All 27 are regression cases in this integrated checkout, including the previously
+All 27 are regression cases in this checkout, including the previously
 failing blocked-ACK cases fixed by PR #235. A `known-gaps faults` selection now
 matches no tests and fails explicitly rather than reporting a misleading pass.
 The six small fault-engine checks also run under normal `cargo test`; they

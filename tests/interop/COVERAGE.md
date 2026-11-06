@@ -3,7 +3,7 @@
 This harness is a growing collection of real-process interoperability tests,
 not a certification of complete SIP conformance. A passing case covers only
 the exchange and assertions stated for that case.
-This local branch integrates the submitted PRs with upstream `895d443` (0.8.1).
+This matrix describes the current PR stack on upstream `895d443` (0.8.1).
 
 ## Established-dialog re-INVITE bridge
 
@@ -112,9 +112,9 @@ accepting other response codes.
 
 ## Executed matrix
 
-There are 208 short external-peer test executions, plus two optional soak variants:
-206 regression cases and 2 SHA-256 known-gap probes. The lost-PRACK-response,
-application lost-BYE-response and fault-injection cases are UDP-only;
+The short suite has 208 external-peer test executions (plus two optional soak variants):
+206 regression cases and 2 known-gap probes. The lost-PRACK-response,
+application lost-BYE-response and all fault-injection cases are UDP-only;
 the other families run on both transports.
 
 | Area | Exchanges / assertions | Executions |
