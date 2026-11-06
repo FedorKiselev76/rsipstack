@@ -30,7 +30,229 @@ use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+use rsipstack::dialog::termination::TerminationOptions;
 const DEADLINE: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn termination_waits_for_matching_uas_ack_and_coalesces_observers() -> Result {
+    let mut node = Node::new(None).await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let (invite, dialog, task) = incoming_call(&mut node, &peer).await?;
+    // Terminate while the success is only admitted, before WaitAck is visible.
+    let response_receipt = dialog.start_response(StatusCode::OK, None, None)?;
+    let termination = dialog.start_termination(
+        TerminationOptions::default().with_reason("SIP;cause=200;text=\"done\""),
+    )?;
+    let second = dialog.start_termination(Default::default())?;
+    assert_eq!(termination.id(), second.id());
+    let observer = termination.clone();
+    let waiter = tokio::spawn(async move { observer.wait().await });
+    waiter.abort();
+    let success = response(&peer, StatusCode::OK).await?;
+    response_receipt.wait_sent().await?;
+    let ack = node.endpoint.make_ack(&invite, &success)?;
+    let mut wrong = ack.clone();
+    wrong
+        .cseq_header_mut()?
+        .mut_seq(invite.cseq_header()?.seq()? + 1)?;
+    peer.send_to(wrong.to_string().as_bytes(), node.local)
+        .await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), request(&peer, Method::Bye))
+            .await
+            .is_err()
+    );
+    peer.send_to(ack.to_string().as_bytes(), node.local).await?;
+    let (bye, source) = request(&peer, Method::Bye).await?;
+    tokio::time::timeout(DEADLINE, async {
+        while !dialog.state().is_terminated() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    // Session termination must not wait for the BYE response, while the
+    // operation still owns the exchange and cannot complete prematurely.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), termination.wait())
+            .await
+            .is_err()
+    );
+    assert!(bye
+        .headers
+        .iter()
+        .any(|h| matches!(h, Header::Reason(v) if v.value().contains("done"))));
+    answer(&node, &peer, &bye, source, StatusCode::OK).await?;
+    let result = tokio::time::timeout(DEADLINE, termination.wait()).await?;
+    result.signaling_result().map_err(Clone::clone)?;
+    assert!(result.dialog_state().is_terminated());
+    assert!(result.progress().bye.as_ref().unwrap().response().is_some());
+    assert_eq!(
+        dialog.start_termination(Default::default())?.id(),
+        second.id()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), request(&peer, Method::Bye))
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(DEADLINE, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn termination_missing_uas_ack_shares_one_bye_with_timeout_cleanup() -> Result {
+    let mut node = Node::new(None).await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let (_, dialog, task) = incoming_call(&mut node, &peer).await?;
+    dialog
+        .start_response(StatusCode::OK, None, None)?
+        .wait_sent()
+        .await?;
+    response(&peer, StatusCode::OK).await?;
+    let started = tokio::time::Instant::now();
+    let termination = dialog.start_termination(Default::default())?;
+    let (bye, source) = request(&peer, Method::Bye).await?;
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    answer(&node, &peer, &bye, source, StatusCode::OK).await?;
+    let completed = tokio::time::timeout(DEADLINE, termination.wait()).await?;
+    completed.signaling_result().map_err(Clone::clone)?;
+    assert!(matches!(
+        completed.dialog_state(),
+        rsipstack::dialog::dialog::DialogState::Terminated(
+            _,
+            rsipstack::dialog::dialog::TerminatedReason::Timeout
+        )
+    ));
+    tokio::time::timeout(DEADLINE, task).await???;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), request(&peer, Method::Bye))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn termination_rejects_early_uas_and_reports_lost_ack_owner() -> Result {
+    let mut node = Node::new(None).await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let (invite, dialog, task) = incoming_call(&mut node, &peer).await?;
+    let operation = dialog
+        .start_termination(TerminationOptions::default().with_rejection(StatusCode::BusyHere))?;
+    let rejected = response(&peer, StatusCode::BusyHere).await?;
+    let completed = tokio::time::timeout(DEADLINE, operation.wait()).await?;
+    completed.signaling_result().map_err(Clone::clone)?;
+    assert!(
+        completed
+            .progress()
+            .rejection
+            .as_ref()
+            .unwrap()
+            .transport_accepted
+    );
+    let ack = node.endpoint.make_ack(&invite, &rejected)?;
+    peer.send_to(ack.to_string().as_bytes(), node.local).await?;
+    tokio::time::timeout(DEADLINE, task).await???;
+
+    let mut node = Node::new(None).await?;
+    let (_, dialog, task) = incoming_call(&mut node, &peer).await?;
+    dialog
+        .start_response(StatusCode::OK, None, None)?
+        .wait_sent()
+        .await?;
+    let operation = dialog.start_termination(Default::default())?;
+    task.abort();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, operation.wait())
+            .await?
+            .signaling_result(),
+        Err(OperationError::DriverStopped)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), request(&peer, Method::Bye))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn termination_cancels_early_uac_and_retains_late_success_and_cleanup() -> Result {
+    for success in [false, true] {
+        let node = Node::new(None).await?;
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let (dialog, _initial) = node
+            .layer
+            .start_invite(node.options(peer.local_addr()?)?, node.states.clone())?;
+        let (invite, source) = request(&peer, Method::Invite).await?;
+        let termination = dialog.start_termination(
+            TerminationOptions::default().with_reason("SIP;cause=200;text=\"stop\""),
+        )?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), request(&peer, Method::Cancel))
+                .await
+                .is_err()
+        );
+        answer(&node, &peer, &invite, source, StatusCode::Trying).await?;
+        let (cancel, _) = request(&peer, Method::Cancel).await?;
+        assert!(cancel
+            .headers
+            .iter()
+            .any(|h| matches!(h, Header::Reason(_))));
+        answer(&node, &peer, &cancel, source, StatusCode::OK).await?;
+        let final_code = if success {
+            StatusCode::OK
+        } else {
+            StatusCode::RequestTerminated
+        };
+        answer(&node, &peer, &invite, source, final_code.clone()).await?;
+        request(&peer, Method::Ack).await?;
+        if success {
+            let (bye, source) = request(&peer, Method::Bye).await?;
+            assert!(bye.headers.iter().any(|h| matches!(h, Header::Reason(_))));
+            answer(&node, &peer, &bye, source, StatusCode::OK).await?;
+        }
+        let completed = tokio::time::timeout(DEADLINE, termination.wait()).await?;
+        completed.signaling_result().map_err(Clone::clone)?;
+        assert_eq!(
+            completed
+                .progress()
+                .initial_invite
+                .as_ref()
+                .unwrap()
+                .response()
+                .unwrap()
+                .status_code,
+            final_code
+        );
+        assert_eq!(completed.progress().bye.is_some(), success);
+        assert!(completed.dialog_state().is_terminated());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn termination_before_initial_poll_sends_nothing() -> Result {
+    let node = Node::new(None).await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let (dialog, _initial) = node
+        .layer
+        .start_invite(node.options(peer.local_addr()?)?, node.states.clone())?;
+    let operation = dialog.start_termination(Default::default())?;
+    let completed = tokio::time::timeout(DEADLINE, operation.wait()).await?;
+    completed.signaling_result().map_err(Clone::clone)?;
+    assert!(completed.dialog_state().is_terminated());
+    assert!(matches!(
+        completed.progress().cancellation,
+        Some(CancelCompletion::SuppressedBeforeSend)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), message(&peer))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
 
 struct Node {
     stop: CancellationToken,
@@ -173,7 +395,7 @@ async fn answer(
     status: StatusCode,
 ) -> Result<Response> {
     let mut response = node.endpoint.make_response(req, status, None);
-    if response.status_code != StatusCode::Trying {
+    if response.status_code != StatusCode::Trying && response.to_header()?.tag()?.is_none() {
         response.to_header_mut()?.mut_tag("peer".into())?;
     }
     response.headers.unique_push(Header::Contact(
@@ -558,6 +780,63 @@ struct Gate {
     entered: CancellationToken,
     release: CancellationToken,
     fail: bool,
+}
+
+#[tokio::test]
+async fn termination_observes_storage_failure_or_waits_for_persisted_success_and_ack() -> Result {
+    for fail in [false, true] {
+        let storage = Arc::new(Gate {
+            entered: CancellationToken::new(),
+            release: CancellationToken::new(),
+            fail,
+        });
+        let mut node = Node::new(Some(storage.clone())).await?;
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let (invite, dialog, task) = incoming_call(&mut node, &peer).await?;
+        let receipt = dialog.start_response(StatusCode::OK, None, None)?;
+        tokio::time::timeout(DEADLINE, storage.entered.cancelled()).await?;
+        let operation = dialog.start_termination(Default::default())?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), operation.wait())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), message(&peer))
+                .await
+                .is_err()
+        );
+        storage.release.cancel();
+        if fail {
+            assert!(matches!(
+                receipt.wait_sent().await,
+                Err(ResponseError::Persistence(_))
+            ));
+            let completed = tokio::time::timeout(DEADLINE, operation.wait()).await?;
+            assert!(matches!(
+                completed.signaling_result(),
+                Err(OperationError::Persistence(_))
+            ));
+            assert!(completed.progress().bye.is_none());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), message(&peer))
+                    .await
+                    .is_err()
+            );
+        } else {
+            receipt.wait_sent().await?;
+            let success = response(&peer, StatusCode::OK).await?;
+            let ack = node.endpoint.make_ack(&invite, &success)?;
+            peer.send_to(ack.to_string().as_bytes(), node.local).await?;
+            let (bye, source) = request(&peer, Method::Bye).await?;
+            answer(&node, &peer, &bye, source, StatusCode::OK).await?;
+            let completed = tokio::time::timeout(DEADLINE, operation.wait()).await?;
+            completed.signaling_result().map_err(Clone::clone)?;
+            assert!(dialog.persistence_status().unwrap().failure_kind.is_none());
+        }
+        task.abort();
+    }
+    Ok(())
 }
 #[async_trait::async_trait]
 impl DialogPersistence for Gate {

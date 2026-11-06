@@ -136,6 +136,8 @@ pub(crate) struct InitialControl {
     pub(crate) suppressed: AtomicBool,
     released: AtomicBool,
     cancellation: Mutex<Option<CancelOperation>>,
+    cancel_headers: Mutex<Vec<Header>>,
+    pub(super) cleanup: Mutex<Option<OperationCompletion>>,
 }
 impl InitialControl {
     pub(crate) fn new(dialog: InviteDialog) -> Arc<Self> {
@@ -148,12 +150,18 @@ impl InitialControl {
             suppressed: AtomicBool::new(false),
             released: AtomicBool::new(false),
             cancellation: Mutex::new(None),
+            cancel_headers: Mutex::new(Vec::new()),
+            cleanup: Mutex::new(None),
         })
     }
     pub(crate) fn release_operation(&self) {
         if !self.released.swap(true, Ordering::SeqCst) {
             self.dialog.inner.finish_owned_operation();
         }
+    }
+    pub(super) fn termination_headers(&self) -> Option<Vec<Header>> {
+        let headers = self.cancel_headers.lock().clone();
+        (!headers.is_empty()).then_some(headers)
     }
     pub(crate) fn begin_attempt(&self) -> bool {
         let _state = self.dialog.inner.state.lock();
@@ -174,12 +182,16 @@ impl InitialControl {
         ready.cancel();
     }
     pub(crate) fn cancel(self: &Arc<Self>) -> CancelOperation {
+        self.cancel_with_headers(Vec::new())
+    }
+    pub(crate) fn cancel_with_headers(self: &Arc<Self>, headers: Vec<Header>) -> CancelOperation {
         let mut current = self.cancellation.lock();
         if let Some(operation) = &*current {
             return operation.clone();
         }
         let operation = CancelOperation::new();
         *current = Some(operation.clone());
+        *self.cancel_headers.lock() = headers;
         {
             let state = self.dialog.inner.state.lock();
             if !matches!(
@@ -244,6 +256,7 @@ impl InitialControl {
                 .headers
                 .retain(|h| !matches!(h, Header::ContentType(_) | Header::ContentLength(_)));
             request.headers.unique_push(Header::ContentLength(0.into()));
+            request.headers.extend(self.cancel_headers.lock().clone());
             request
                 .cseq_header_mut()?
                 .mut_seq(seq)?

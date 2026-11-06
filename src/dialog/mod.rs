@@ -26,6 +26,7 @@ pub mod server_dialog;
 pub mod session_timer;
 pub mod snapshot;
 pub mod subscription;
+pub mod termination;
 
 #[cfg(test)]
 mod tests;

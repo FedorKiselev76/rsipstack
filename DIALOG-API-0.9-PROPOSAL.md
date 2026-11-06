@@ -136,6 +136,20 @@ deadline and a defined fallback. Existing `InviteAnswerHandler` provides the
 starting point for offerless exchanges. Use the matching request's ACK, not a
 dialog-wide last ACK.
 
+The experiment now provides `start_termination(TerminationOptions)` for a common
+termination intent across early, WaitAck and confirmed sessions. The application
+selects the unanswered incoming-call status and optional Reason; the stack
+selects CANCEL, rejection or BYE. The first admitted options win and repeated
+calls observe the same operation. For an outgoing early call, the owning initial
+operation handles late success with ACK followed by BYE. An incoming success
+waits for matching ACK or the ACK timeout before local BYE.
+
+`TerminationCompletion` retains separate cancellation, initial INVITE, rejection
+and BYE results when applicable. Session termination and completion of that
+signaling are separate boundaries. Existing raw initial-call APIs remain available;
+early outgoing calls need `start_invite` to use managed termination. Termination
+completion does not imply retirement of every transaction or a global drain.
+
 Advanced early branching belongs to the initial-INVITE controller. Each branch
 has immutable identity and its own SDP history. The simple path selects one;
 advanced policy observes/selects branches while the stack owns ACK and cleanup.

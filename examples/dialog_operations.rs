@@ -12,6 +12,7 @@ use rsipstack::{
         invitation::InviteOption,
         operation::{DialogOperation, OperationCompletion, ResponseOrigin},
         reinvite::ReinviteOptions,
+        termination::TerminationOptions,
     },
     sip::{Header, HeadersExt, Method, SipMessage, StatusCode},
     transaction::{endpoint::EndpointInnerRef, EndpointBuilder},
@@ -115,7 +116,9 @@ async fn main() -> Result {
     assert!(negotiation.dialog_state().is_confirmed());
     println!("re-INVITE: peer rejected the offer; signaling completed; call remains active");
 
-    let ended = observe("BYE", dialog.start_request(Method::Bye, None, None)?).await?;
+    let termination = dialog.start_termination(TerminationOptions::default())?;
+    let ended = tokio::time::timeout(Duration::from_secs(3), termination.wait()).await?;
+    ended.signaling_result().map_err(Clone::clone)?;
     assert!(ended.dialog_state().is_terminated());
     // With persistence disabled this is immediate. It is not a transaction drain.
     dialog.persistence_barrier().wait().await?;

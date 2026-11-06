@@ -1460,6 +1460,14 @@ impl Transaction {
                     for producer in self.response_acks.drain(..) {
                         producer.trace().acknowledge(Ok(req.clone()));
                     }
+                    if let Some(dialog) = self
+                        .initial_dialog
+                        .lock()
+                        .as_ref()
+                        .and_then(|d| d.upgrade())
+                    {
+                        dialog.finish_server_ack(1);
+                    }
                     self.transition(TransactionState::Terminated).ok();
                     return Some(req.into());
                 }
@@ -1870,6 +1878,16 @@ impl Transaction {
                 match (&self.transaction_type, &timer) {
                     (TransactionType::ServerInvite, TransactionTimer::TimerL(_))
                     | (TransactionType::ClientInvite, TransactionTimer::TimerM(_)) => {
+                        if self.transaction_type == TransactionType::ServerInvite {
+                            if let Some(dialog) = self
+                                .initial_dialog
+                                .lock()
+                                .as_ref()
+                                .and_then(|d| d.upgrade())
+                            {
+                                dialog.finish_server_ack(2);
+                            }
+                        }
                         for producer in self.response_acks.drain(..) {
                             producer.trace().acknowledge(Err(ResponseError::AckTimeout));
                         }
@@ -2339,6 +2357,16 @@ impl Drop for AckRouteGuard {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
+        if self.transaction_type == TransactionType::ServerInvite {
+            if let Some(dialog) = self
+                .initial_dialog
+                .lock()
+                .as_ref()
+                .and_then(|d| d.upgrade())
+            {
+                dialog.finish_server_ack(3);
+            }
+        }
         self.cleanup();
         trace!(key=%self.key, state=%self.state, "transaction dropped");
     }

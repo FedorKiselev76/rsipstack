@@ -39,6 +39,9 @@ impl Default for ResponseAdmission {
     }
 }
 impl ResponseAdmission {
+    pub(super) fn final_admitted(&self) -> bool {
+        *self.0.lock()
+    }
     pub(super) fn submit<T>(
         &self,
         status: &StatusCode,

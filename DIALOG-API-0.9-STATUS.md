@@ -15,8 +15,8 @@ cargo run --offline --example dialog_operations
 ```
 
 The example starts a small peer on loopback UDP and needs no external SIP service.
-It establishes a call through `start_invite`, then uses owned operations for INFO,
-re-INVITE and BYE. It checks:
+It establishes a call through `start_invite`, then uses owned operations for INFO and
+re-INVITE, followed by `start_termination`. It checks:
 
 - INFO receives a peer 200.
 - re-INVITE receives a peer 488, is ACKed, and leaves the call confirmed.
@@ -28,6 +28,44 @@ bounded signaling demonstration, not a PJSIP/SIPp interoperability run, RTP test
 durable storage adapter or production graceful-shutdown implementation.
 
 ## Verified in this working tree
+
+### Unified session termination and the media B2BUA
+
+`InviteDialog::start_termination(TerminationOptions)` now owns termination in
+all call phases. Applications choose a reason and the rejection status for an
+unanswered incoming call. The stack selects cancellation, rejection or BYE,
+waits for the UAS ACK boundary, and preserves separate signaling results.
+Repeated termination calls share one operation; dropping a waiter does not
+cancel it. A session ends when BYE is handed to its transaction, while the
+operation continues observing its response and required checkpoints.
+
+The media B2BUA now uses this API for both legs, including early cancellation,
+a final response already admitted, WaitAck, ACK timeout and late successful
+responses. Incoming responses use receipts; keepalive uses owned OPTIONS.
+The router delegates dialog matching and remote CSeq validation to rsipstack,
+including OPTIONS in early dialogs and WaitAck. The incoming dialog driver owns
+100 Trying. Standalone OPTIONS and rejection of requests without a matching
+dialog remain transaction-level dispatch work.
+
+Media and SDP remain application policy: this consumer answers re-INVITE/UPDATE
+independently on each media leg. It does not use the library's `ReinviteBridge`.
+The earlier mention of an existing re-INVITE bridge in this document referred
+imprecisely to that application media policy.
+
+Validation passed: 744 library tests, 2 ownership/restore tests, 11 confirmed
+operation tests, 15 setup/termination tests and 10 proxy operation tests. The
+termination regressions cover queued success, wrong/matching/missing ACK,
+coalesced observers, early rejection, owner loss, early cancellation, late success,
+termination before first poll, and delayed/failed persistence. Documentation tests
+passed (75 passed, one ignored); all-targets, Embassy, formatting and the runnable
+example passed. The 206 PJSIP/SIPp regression scenarios passed with persistence
+enabled; artifacts are in `target/interop/results/20261106T194447Z-56423/`.
+Known-gap probes and soak scenarios are outside this selection.
+
+The media B2BUA passed 143 library tests, all-targets compilation and its debug
+binary build using the prepared native codec cache. This closes its remaining
+dialog call-site fallbacks; it does not implement a general shutdown/drain API or
+complete the signaling-agent migration.
 
 ### Separate proxy API
 
@@ -158,7 +196,7 @@ No PR or remote publication was made.
 | --- | --- | --- |
 | Durable outbound call service | 142 library tests passed, 1 ignored; all targets compile. | Confirmed INFO/OPTIONS/re-INVITE/BYE use owned operations. Late successful renegotiation cleanup is explicit application policy using its completion receipt. Interrupted snapshots stay outside the live registry and use recovery-only BYE. Initial INVITE/CANCEL use owned operations; abandoning call setup explicitly requests cancellation as application policy. Incoming replies await send receipts. |
 | Programmable signaling agent | 10 library + 7 contract + 34 UDP + 3 proxy tests passed; 2 UDP entries ignored; 9 embedding tests passed; all host targets with the feature compile. | Removed prepared requests and application CSeq reservation for managed dialogs. An independent writer commits native snapshots and merges them with business state without stale actor rollback. Native recovery uses the same cleanup API. Incoming in-dialog replies await send receipts. Initial setup, unselected forks and legacy records without native metadata retain existing paths. Separate proxy mode delegates forwarding to the new proxy layer. |
-| Media B2BUA | 143 library tests passed; all targets compile; debug binaries built offline. | Confirmed keepalive OPTIONS and teardown BYE are stack-owned. Dropping probe observation no longer aborts accepted SIP work. Initial INVITE/CANCEL and incoming responses use the new operations/receipts. Media/SDP policy, the re-INVITE bridge and UAS WaitAck termination retain their existing paths. |
+| Media B2BUA | 143 library tests passed; all targets compile; debug binaries built offline. | Initial INVITE, keepalive OPTIONS, all-phase termination and incoming responses use owned operations/receipts. Dialog matching and remote CSeq validation belong to the stack. Dropped observers do not abort accepted signaling. Media/SDP policy and independent re-INVITE/UPDATE answers remain application responsibilities. |
 
 A graceful restart test now waits for observed SIP quiescence before shutdown;
 sending ACK alone does not prove it was processed. Interrupted restart tests keep

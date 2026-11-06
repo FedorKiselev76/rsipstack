@@ -756,6 +756,18 @@ impl InviteDialog {
             self.inner.update_remote_tag(tag.value())?;
         }
         self.update_remote_target_from_2xx(resp)?;
+        let control = self.inner.initial_operation.lock().upgrade();
+        if let Some(control) = control {
+            let operation = self
+                .admit_operation(Method::Bye, control.termination_headers(), None, None, true)
+                .map_err(|e| crate::Error::Error(e.to_string()))?;
+            let result = operation.wait().await;
+            let signaling = result
+                .signaling_result()
+                .map_err(|e| crate::Error::Error(e.to_string()));
+            *control.cleanup.lock() = Some(result);
+            return signaling;
+        }
         let request = self
             .inner
             .make_request(Method::Bye, None, None, None, None, None)?;
@@ -1049,6 +1061,12 @@ impl InviteDialog {
     /// Handle an incoming transaction routed to this dialog.
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
         self.inner.bind_persistence(tx);
+        if self.inner.is_terminated() && tx.original.method != Method::PRack {
+            if tx.original.method != Method::Ack {
+                tx.reply(StatusCode::CallTransactionDoesNotExist).await?;
+            }
+            return Ok(());
+        }
         trace!(
             id = %self.id(),
             method = %tx.original.method,
@@ -1101,6 +1119,12 @@ impl InviteDialog {
         // A locally originated dialog can receive PRACK for its re-INVITE.
         if tx.original.method == Method::PRack {
             return self.handle_prack(tx).await;
+        }
+        // OPTIONS is valid in an early dialog and while a UAS awaits ACK too.
+        // Sequence admission above is shared with confirmed requests; the
+        // application supplies response policy, never its own CSeq gate.
+        if tx.original.method == Method::Options {
+            return self.handle_options(tx).await;
         }
         if self.inner.is_confirmed() {
             // Validate before the application can change its media state or

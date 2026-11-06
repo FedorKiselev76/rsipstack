@@ -26,6 +26,16 @@ pub struct OperationId {
     sequence: u64,
 }
 impl OperationId {
+    pub(super) fn admit(dialog: &Arc<DialogInner>) -> Self {
+        let _state = dialog.state.lock();
+        let mut lifecycle = dialog.lifecycle.lock();
+        lifecycle.operations += 1;
+        lifecycle.revision += 1;
+        Self {
+            dialog: dialog.id.lock().clone(),
+            sequence: lifecycle.revision,
+        }
+    }
     pub fn dialog(&self) -> &DialogId {
         &self.dialog
     }
@@ -156,17 +166,7 @@ pub(crate) struct OperationTrace {
 }
 impl OperationTrace {
     pub(crate) fn admitted(dialog: &Arc<DialogInner>) -> Arc<Self> {
-        let _state = dialog.state.lock();
-        let mut lifecycle = dialog.lifecycle.lock();
-        lifecycle.operations += 1;
-        lifecycle.revision += 1;
-        Self::new(
-            OperationId {
-                dialog: dialog.id.lock().clone(),
-                sequence: lifecycle.revision,
-            },
-            None,
-        )
+        Self::new(OperationId::admit(dialog), None)
     }
     pub(crate) fn new(id: OperationId, cancellation: Option<CancellationToken>) -> Arc<Self> {
         Arc::new(Self {
@@ -419,7 +419,7 @@ impl InviteDialog {
         result
     }
 
-    fn admit_operation(
+    pub(super) fn admit_operation(
         &self,
         method: Method,
         headers: Option<Vec<Header>>,
@@ -455,7 +455,14 @@ impl InviteDialog {
         }
         let (reservation, id, order) = {
             let state = self.inner.state.lock();
-            if !(state.is_confirmed() || (late_cleanup && state.is_terminated())) {
+            let acknowledged_server = method == Method::Bye
+                && self.role() == TransactionRole::Server
+                && state.waiting_ack()
+                && matches!(self.inner.server_ack_state.load(Ordering::SeqCst), 1 | 2);
+            if !(state.is_confirmed()
+                || acknowledged_server
+                || (late_cleanup && state.is_terminated()))
+            {
                 return Err(AdmissionError::NotConfirmed);
             }
             if let Some(failure) = self.persistence_status().and_then(|s| s.failure_kind) {

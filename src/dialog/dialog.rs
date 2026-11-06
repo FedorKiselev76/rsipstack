@@ -410,6 +410,10 @@ pub struct DialogInner {
     pub(super) initial_operation:
         Mutex<alloc::sync::Weak<super::initial_operation::InitialControl>>,
     pub(super) initial_responses: super::response_operation::ResponseAdmission,
+    pub(super) termination: Mutex<Option<super::termination::TerminationOperation>>,
+    pub(super) state_changed: Mutex<CancellationToken>,
+    pub(crate) server_ack_state: core::sync::atomic::AtomicU8,
+    pub(super) termination_timeout: AtomicBool,
     pub(super) interrupted: Option<super::snapshot::DialogPendingState>,
     pub(super) operation_tail: Mutex<Option<CancellationToken>>,
     pub(crate) persistence_owner: Mutex<alloc::sync::Weak<DialogInner>>,
@@ -645,6 +649,10 @@ impl DialogInner {
             owned_state: false,
             initial_operation: Mutex::new(alloc::sync::Weak::new()),
             initial_responses: Default::default(),
+            termination: Mutex::new(None),
+            state_changed: Mutex::new(CancellationToken::new()),
+            server_ack_state: core::sync::atomic::AtomicU8::new(0),
+            termination_timeout: AtomicBool::new(false),
             interrupted: None,
             operation_tail: Mutex::new(None),
             persistence_owner: Mutex::new(alloc::sync::Weak::new()),
@@ -1701,13 +1709,17 @@ impl DialogInner {
             )
             .await?;
         }
-        if owned_bye {
+        if owned_bye && !self.is_terminated() {
             // Snapshotting the terminal checkpoint also reads identity. Do not
             // retain the temporary identity guard across transition().
             let id = self.id.lock().clone();
-            let reason = match self.role {
-                TransactionRole::Client => TerminatedReason::UacBye,
-                TransactionRole::Server => TerminatedReason::UasBye,
+            let reason = if self.termination_timeout.load(Ordering::SeqCst) {
+                TerminatedReason::Timeout
+            } else {
+                match self.role {
+                    TransactionRole::Client => TerminatedReason::UacBye,
+                    TransactionRole::Server => TerminatedReason::UasBye,
+                }
             };
             self.transition(DialogState::Terminated(id, reason));
             self.checkpoint(super::persistence::DialogCheckpointReason::Terminated, None)
@@ -1851,6 +1863,23 @@ impl DialogInner {
 
         drop(order); // Admit the next first send; responses may overlap.
 
+        // Passing BYE to its client transaction ends the session, even while
+        // its response is pending (RFC 3261 15.1.1). The operation still owns
+        // response/authentication processing and its completion checkpoint.
+        if operation.is_some() && method == Method::Bye && !self.is_terminated() {
+            let id = self.id.lock().clone();
+            let reason = if self.termination_timeout.load(Ordering::SeqCst) {
+                TerminatedReason::Timeout
+            } else if self.role == TransactionRole::Client {
+                TerminatedReason::UacBye
+            } else {
+                TerminatedReason::UasBye
+            };
+            self.transition(DialogState::Terminated(id, reason));
+            self.checkpoint(super::persistence::DialogCheckpointReason::Terminated, None)
+                .await?;
+        }
+
         let mut cancel_watch = options
             .as_ref()
             .map(|o| super::reinvite::RequestCancellation::new(&tx, Some(o.cancellation.clone())));
@@ -1950,7 +1979,7 @@ impl DialogInner {
                             );
                             // A failed in-dialog request does not undo the
                             // established session (RFC 3261 sections 12/14.1).
-                            if self.is_confirmed() {
+                            if self.is_confirmed() || method == Method::Bye {
                                 if method != Method::PRack {
                                     self.clear_remote_reliable(tx.original.cseq_header()?.seq()?);
                                 }
@@ -1994,7 +2023,7 @@ impl DialogInner {
                             // Return the final challenge to the application;
                             // the established dialog remains available for
                             // another operation or normal call teardown.
-                            if self.is_confirmed() {
+                            if self.is_confirmed() || method == Method::Bye {
                                 if method != Method::PRack {
                                     self.clear_remote_reliable(tx.original.cseq_header()?.seq()?);
                                 }
@@ -2270,6 +2299,19 @@ impl DialogInner {
         {
             return;
         }
+        if self.owned_state {
+            self.termination_timeout.store(true, Ordering::SeqCst);
+            let dialog = super::invite_dialog::InviteDialog::from_inner(self.clone());
+            match dialog.start_termination(Default::default()) {
+                Ok(operation) => {
+                    if let Err(error) = operation.wait().await.signaling_result() {
+                        warn!(%error, "owned termination after missing ACK failed");
+                    }
+                }
+                Err(error) => warn!(%error, "termination after missing ACK was not admitted"),
+            }
+            return;
+        }
         let id = self.id.lock().clone();
         warn!(%id, "no ACK for the 2xx within 64*T1, ending the session");
         let bye = self.make_request(Method::Bye, None, None, None, None, None);
@@ -2464,6 +2506,10 @@ impl DialogInner {
             owned_state: false,
             initial_operation: Mutex::new(alloc::sync::Weak::new()),
             initial_responses: Default::default(),
+            termination: Mutex::new(None),
+            state_changed: Mutex::new(CancellationToken::new()),
+            server_ack_state: core::sync::atomic::AtomicU8::new(1),
+            termination_timeout: AtomicBool::new(false),
             interrupted: termination_only.then(|| snapshot.runtime.pending.clone()),
             operation_tail: Mutex::new(None),
             persistence_owner: Mutex::new(alloc::sync::Weak::new()),
@@ -2565,6 +2611,22 @@ impl DialogInner {
         if lifecycle.pending_initial_ack {
             lifecycle.pending_initial_ack = false;
             lifecycle.revision += 1;
+        }
+    }
+
+    pub(crate) fn notify_state_changed(&self) {
+        let old = core::mem::replace(&mut *self.state_changed.lock(), CancellationToken::new());
+        old.cancel();
+    }
+
+    // 1: matching initial ACK; 2: ACK deadline; 3: incoming owner lost.
+    pub(crate) fn finish_server_ack(&self, outcome: u8) {
+        if self
+            .server_ack_state
+            .compare_exchange(0, outcome, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.notify_state_changed();
         }
     }
 
@@ -2734,6 +2796,7 @@ impl DialogInner {
             }
         }
         *old_state = state.clone();
+        self.notify_state_changed();
         if state.is_terminated() {
             self.enqueue_checkpoint_locked(
                 old_state,
