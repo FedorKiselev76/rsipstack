@@ -29,6 +29,37 @@ durable storage adapter or production graceful-shutdown implementation.
 
 ## Verified in this working tree
 
+### Local responses outside dialogs
+
+`Transaction::start_final_response(status, headers, body)` consumes an incoming
+server transaction and returns the existing `ResponseReceipt`. It covers local
+final responses such as standalone OPTIONS and 400/481 rejection, without
+allocating a dialog or introducing a second receipt model. The stack constructs
+identity and length headers, owns sending, retransmission and ACK retention, and
+continues after an observer is dropped. Forced endpoint shutdown remains an
+explicit interruption.
+
+The method accepts final responses only. ACK cannot be answered, and successful
+INVITE responses use the dialog API. Ownership prevents repeated use of the same
+transaction object; already completed raw transactions are rejected. Existing raw
+APIs remain available. Headers cannot override identity, routing or Content-Length,
+including compact names. Invalid admission consumes the transaction without an
+automatic fallback response. Non-dialog responses have no dialog checkpoint.
+
+The media B2BUA's dispatcher now uses this API for standalone OPTIONS and local
+errors. This extends its managed response path beyond dialogs. The six public
+regressions cover UDP response caching, negative INVITE retransmission, matching
+and missing ACK, dropped observers during a blocked send, transport failure,
+forced shutdown and invalid admission. They also exposed and corrected negative
+INVITE ACK-timeout receipts being reported as owner loss.
+
+Validation passed: all 6 new public response tests, 744 library tests, 15 initial
+call/termination tests, and 77 documentation tests (one ignored). All-targets,
+Embassy and formatting checks passed. The media B2BUA passed all 143 library
+tests, all-targets compilation and its debug binary build. The 206-scenario
+interop result below belongs to the preceding termination block; it was not
+rerun for this response-only addition.
+
 ### Unified session termination and the media B2BUA
 
 `InviteDialog::start_termination(TerminationOptions)` now owns termination in

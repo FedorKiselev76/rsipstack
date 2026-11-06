@@ -1851,9 +1851,12 @@ impl Transaction {
                     // resend the response (non-2xx final — RFC 3261 §17.2.1;
                     // 2xx finals route to Accepted, never here)
                     self.retransmit_last_response(&key, &duration).await?;
-                } else if let TransactionTimer::TimerD(_) = timer {
-                    self.transition(TransactionState::Terminated)?;
-                } else if let TransactionTimer::TimerK(_) = timer {
+                } else if matches!(
+                    timer,
+                    TransactionTimer::TimerD(_) | TransactionTimer::TimerK(_)
+                ) {
+                    // Timer D is this implementation's non-2xx UAS ACK
+                    // deadline (Timer H). Expiry is not loss of the owner.
                     for producer in self.response_acks.drain(..) {
                         producer.trace().acknowledge(Err(ResponseError::AckTimeout));
                     }
