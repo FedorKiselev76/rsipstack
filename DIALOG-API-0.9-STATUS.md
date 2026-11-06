@@ -29,6 +29,81 @@ durable storage adapter or production graceful-shutdown implementation.
 
 ## Verified in this working tree
 
+### Incoming ownership and migration guards
+
+The latest block replaces application-owned initial UAS drivers with
+`start_incoming_invite` and adds synchronous `start_incoming_request` admission.
+It includes explicit early UAS branches, initial transport-send observation,
+distinct Request-URI and To, and optional raw provisional-response observation.
+The raw observer does not mean extension negotiation or SDP has been accepted.
+Owned UAC exchanges retain late-success ACK and cleanup after a negative final.
+
+Validated BYE metadata is checkpointed before terminal accounting notification.
+The stack owns initial ACK ordering for subsequent outgoing commands and
+preserves a received ACK's dispatch before the next incoming re-INVITE.
+
+Legacy signaling methods remain public with `#[deprecated]` migration hints.
+The three application adapters reject deprecated calls at compile time. Old-only
+behavior and new owned operations have separate regression coverage; mixed-mode
+ownership guarantees are not promised. Earlier sections below record intermediate
+milestones, including limitations subsequently closed by this block.
+
+The signaling router's B2BUA mode now uses managed initial INVITE/CANCEL, early
+branches, incoming responses and termination. It no longer adopts a confirmed
+dialog after doing initial signaling itself. Legacy storage reconstruction remains
+explicit and conservative; unfinished initial ACK replay is still unsupported.
+A general admission cutoff/drain API and long-duration qualification remain open.
+
+Validation for this block: 744 library tests (including legacy behavior), 45
+public API tests and 79 documentation tests passed; one documentation test is
+ignored. The additional early-BYE gap probe below is explicitly ignored and
+fails when run directly. All-targets and Embassy checks passed. The 206-scenario PJSIP/SIPp
+regression suite passed with persistence disabled and enabled. Consumer package
+results: 143 media B2BUA tests; 54 signaling-router tests with two intentionally
+ignored entries; CallAPI 143 library tests with one database-dependent test
+ignored. Consumer notes record additional integration checks and the exact stack
+revision. These results do not certify mixed legacy/owned calls on one dialog.
+
+### RustPBX source compatibility assessment
+
+Read-only assessment of `restsend/rustpbx` main at
+[`10c792f84a2f18b5d86063c350b2524f5a6e5a4e`](https://github.com/restsend/rustpbx/tree/10c792f84a2f18b5d86063c350b2524f5a6e5a4e),
+whose manifest selects rsipstack 0.8.1. RustPBX has not been migrated or built
+against this experiment. This assessment establishes integration work, not
+downstream compatibility certification.
+
+| Existing consumer behavior | Managed API mapping / migration requirement |
+| --- | --- |
+| Independent caller/callee dialogs, media transforms, hold/resume | Keep those application policies; use `start_reinvite` and inspect the retained response and signaling outcome separately. `ReinviteBridge` is optional. |
+| Incoming INFO, OPTIONS, re-INVITE and NOTIFY events | Keep state-channel dispatch and application handlers; use response receipts. Admit transactions synchronously before asynchronous handling. |
+| REFER, transfer, recording control and SIP-fragment NOTIFY | Use generic managed requests with application headers/body; transfer and media policy stay outside the stack. |
+| Attempt deadlines and losing outbound forks | Retain operation/dialog handles and explicitly request cancellation/termination. Dropping a managed observer does not cancel an INVITE. |
+| Borrowed `&mut Transaction` middleware | Run authentication/routing first, then transfer the transaction to the owned driver. Preserve early 100 Trying while routing is pending. |
+| Per-leg session refresh and 422 retry | Initially keep RustPBX's timer controller and leave stack timers disabled. Enabling both controllers would create competing refreshes. |
+
+The cancellation difference is explicit in RustPBX's
+[attempt loop](https://github.com/restsend/rustpbx/blob/10c792f84a2f18b5d86063c350b2524f5a6e5a4e/src/proxy/proxy_call/sip_session/session.rs#L7596).
+Its [borrowed incoming dispatch](https://github.com/restsend/rustpbx/blob/10c792f84a2f18b5d86063c350b2524f5a6e5a4e/src/proxy/call.rs#L2532)
+and [refresh controller](https://github.com/restsend/rustpbx/blob/10c792f84a2f18b5d86063c350b2524f5a6e5a4e/src/proxy/proxy_call/sip_session/session.rs#L9464)
+make these semantic changes necessary; method renaming alone is insufficient.
+
+One concrete gap was reproduced from the
+[early-BYE cleanup path](https://github.com/restsend/rustpbx/blob/10c792f84a2f18b5d86063c350b2524f5a6e5a4e/src/proxy/proxy_call/sip_session/session.rs#L1859):
+the owned incoming driver answers an early BYE but leaves the original INVITE
+without its final response. [RFC 3261 section 15.1.2](https://www.rfc-editor.org/rfc/rfc3261.html#section-15.1.2)
+requires answering pending requests and recommends 487. The explicit ignored
+probe `owned_early_bye_completes_the_original_invite` fails with a bounded timeout:
+
+```sh
+cargo test --test dialog_setup_operations owned_early_bye_completes_the_original_invite -- --ignored --exact
+```
+
+This is a known gap, not a passing regression. It must be resolved, including the
+interaction with final-response admission and logical early branches, before
+claiming complete RustPBX setup/teardown coverage. No RustPBX production behavior
+was changed by this assessment.
+
+
 ### Local responses outside dialogs
 
 `Transaction::start_final_response(status, headers, body)` consumes an incoming

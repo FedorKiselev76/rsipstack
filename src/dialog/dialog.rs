@@ -71,6 +71,7 @@ impl TransactionCommand {
                     command.body,
                 ),
                 producer: Some(command.producer),
+                initial_owner: None,
             },
         }
     }
@@ -122,6 +123,7 @@ impl TransactionHandle {
         Ok(receipt)
     }
 
+    #[deprecated(note = "Use start_response and wait_sent to observe response transmission")]
     pub async fn reply(
         &self,
         status: StatusCode,
@@ -129,6 +131,7 @@ impl TransactionHandle {
         self.respond(status, None, None).await
     }
 
+    #[deprecated(note = "Use start_response and wait_sent to observe response transmission")]
     pub async fn respond(
         &self,
         status: StatusCode,
@@ -409,7 +412,8 @@ pub struct DialogInner {
     pub(super) owned_state: bool,
     pub(super) initial_operation:
         Mutex<alloc::sync::Weak<super::initial_operation::InitialControl>>,
-    pub(super) initial_responses: super::response_operation::ResponseAdmission,
+    pub(super) initial_responses: Arc<super::response_operation::ResponseAdmission>,
+    pub(crate) incoming_invite: Mutex<alloc::sync::Weak<super::incoming::IncomingInviteInner>>,
     pub(super) termination: Mutex<Option<super::termination::TerminationOperation>>,
     pub(super) state_changed: Mutex<CancellationToken>,
     pub(crate) server_ack_state: core::sync::atomic::AtomicU8,
@@ -649,6 +653,7 @@ impl DialogInner {
             owned_state: false,
             initial_operation: Mutex::new(alloc::sync::Weak::new()),
             initial_responses: Default::default(),
+            incoming_invite: Mutex::new(alloc::sync::Weak::new()),
             termination: Mutex::new(None),
             state_changed: Mutex::new(CancellationToken::new()),
             server_ack_state: core::sync::atomic::AtomicU8::new(0),
@@ -1676,6 +1681,17 @@ impl DialogInner {
     ) -> Result<Option<Response>> {
         let negotiation = Self::is_target_refresh(&tx.original.method);
         let owned_bye = tx.operation.is_some() && tx.original.method == Method::Bye;
+        if tx.operation.is_some() && tx.original.method != Method::Cancel {
+            let gate = self.initial_ack.lock().clone();
+            if let Some(gate) = gate {
+                gate.done.cancelled().await;
+                if !gate.completed.load(Ordering::SeqCst) {
+                    return Err(crate::Error::Error(
+                        "initial INVITE ACK was interrupted".into(),
+                    ));
+                }
+            }
+        }
         if negotiation {
             self.begin_negotiation();
         }
@@ -2172,7 +2188,7 @@ impl DialogInner {
             .await
     }
 
-    pub(super) fn reserve_invite(&self, tx: &Transaction) -> Result<()> {
+    pub(crate) fn reserve_invite(&self, tx: &Transaction) -> Result<()> {
         tx.reserve_invite(&self.invite_usage).map_err(|_| {
             crate::Error::DialogError(
                 "an INVITE transaction is already in progress".into(),
@@ -2506,6 +2522,7 @@ impl DialogInner {
             owned_state: false,
             initial_operation: Mutex::new(alloc::sync::Weak::new()),
             initial_responses: Default::default(),
+            incoming_invite: Mutex::new(alloc::sync::Weak::new()),
             termination: Mutex::new(None),
             state_changed: Mutex::new(CancellationToken::new()),
             server_ack_state: core::sync::atomic::AtomicU8::new(1),
@@ -2672,22 +2689,36 @@ impl DialogInner {
         );
     }
 
-    pub(crate) fn terminate_remote_bye(
+    pub(crate) async fn terminate_remote_bye(
         &self,
         reason: TerminatedReason,
         time: super::lifecycle::LifecycleTime,
-    ) {
-        let id = self.id.lock().clone();
-        let mut state = self.state.lock();
-        if !state.is_terminated() {
-            self.lifecycle.lock().emit(
-                id.clone(),
-                self.role,
-                time,
-                super::lifecycle::DialogLifecycleKind::RemoteByeReceived,
-            );
-            self.transition_locked(&mut state, DialogState::Terminated(id, reason));
+        request: &Request,
+    ) -> Result<()> {
+        {
+            let id = self.id.lock().clone();
+            let mut state = self.state.lock();
+            if !state.is_terminated() {
+                self.lifecycle.lock().emit(
+                    id.clone(),
+                    self.role,
+                    time,
+                    super::lifecycle::DialogLifecycleKind::RemoteByeReceived,
+                );
+                // Queue the validated request before the terminal checkpoint can
+                // release notifications or finalize application accounting.
+                self.enqueue_checkpoint_locked(
+                    &state,
+                    super::persistence::DialogCheckpointReason::RemoteTerminationReceived,
+                    Some(SipMessage::Request(request.clone())),
+                );
+                self.transition_locked(&mut state, DialogState::Terminated(id, reason));
+            }
         }
+        self.persistence_barrier()
+            .wait()
+            .await
+            .map_err(|error| crate::Error::Error(error.to_string()))
     }
 
     pub(super) fn transition(&self, state: DialogState) {
@@ -3035,6 +3066,9 @@ impl Dialog {
         }
     }
 
+    #[deprecated(
+        note = "Use start_incoming_request to admit requests before asynchronous dispatch"
+    )]
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
         match self {
             Dialog::Invite(d) => d.handle(tx).await,

@@ -2,8 +2,8 @@
 //!
 //! `InviteDialog` is the role-agnostic INVITE dialog type. It wraps the same
 //! [`DialogInnerRef`] as the legacy [`ServerInviteDialog`] /
-//! [`ClientInviteDialog`] wrappers and exposes the full method surface of
-//! both, with role-specific behavior selected by [`InviteDialog::role`].
+//! [`ClientInviteDialog`] wrappers. Its public signaling methods transfer
+//! ownership to stack-managed operations and return observable receipts.
 //!
 //! This is the preferred type going forward; the legacy types are retained
 //! as thin forwarding wrappers marked `#[deprecated]`.
@@ -41,10 +41,18 @@ fn glare_backoff_ms(role: TransactionRole) -> u64 {
 
 /// Unified INVITE dialog that can act as either a UAS (Server) or UAC (Client).
 ///
-/// Role-specific methods (e.g. `ringing`/`accept`/`reject` for UAS, or
-/// `cancel`/`hangup`/`options`/`process_invite` for UAC) are no-ops when
-/// invoked on the "wrong" role, except `cancel` and `process_invite`, which
-/// return an error for a UAS.
+/// Use `start_request`, `start_reinvite`, `start_response`,
+/// `start_incoming_request` and `start_termination` for signaling. Legacy
+/// borrowed-future methods remain deprecated for migration. Applications can
+/// use `#![deny(deprecated)]` to prohibit accidental fallback.
+///
+/// ```compile_fail
+/// #![deny(deprecated)]
+/// use rsipstack::dialog::invite_dialog::InviteDialog;
+/// async fn legacy_call(dialog: &InviteDialog) {
+///     let _ = dialog.bye().await;
+/// }
+/// ```
 #[derive(Clone)]
 pub struct InviteDialog {
     pub(super) inner: DialogInnerRef,
@@ -169,6 +177,7 @@ impl InviteDialog {
                         ResponseSubmission {
                             response,
                             producer: Some(producer),
+                            initial_owner: Some(Arc::downgrade(&self.inner)),
                         }
                         .event(),
                     )
@@ -179,6 +188,7 @@ impl InviteDialog {
 
     /// Send `180 Ringing` (or `183 Session Progress` when a body is given).
     /// No-op for UAC dialogs.
+    #[deprecated(note = "Use start_response to retain stack ownership and observe completion")]
     pub fn ringing(&self, headers: Option<Vec<Header>>, body: Option<Vec<u8>>) -> Result<()> {
         if self.role() != TransactionRole::Server {
             return Ok(());
@@ -208,6 +218,7 @@ impl InviteDialog {
 
     /// Accept the incoming INVITE with a `200 OK`.
     /// No-op for UAC dialogs.
+    #[deprecated(note = "Use start_response to retain stack ownership and observe completion")]
     pub fn accept(&self, headers: Option<Vec<Header>>, body: Option<Vec<u8>>) -> Result<()> {
         if self.role() != TransactionRole::Server {
             return Ok(());
@@ -226,6 +237,7 @@ impl InviteDialog {
 
     /// Accept the incoming INVITE with a NAT-aware public Contact header.
     /// No-op for UAC dialogs.
+    #[deprecated(note = "Use start_response to retain stack ownership and observe completion")]
     pub fn accept_with_public_contact(
         &self,
         username: &str,
@@ -247,6 +259,7 @@ impl InviteDialog {
 
     /// Reject the incoming INVITE (default `603 Decline`).
     /// No-op for UAC dialogs.
+    #[deprecated(note = "Use start_response to retain stack ownership and observe completion")]
     pub fn reject(&self, code: Option<StatusCode>, reason: Option<String>) -> Result<()> {
         if self.role() != TransactionRole::Server {
             return Ok(());
@@ -300,6 +313,7 @@ impl InviteDialog {
 
     /// Send a BYE request to terminate the dialog.
     /// No-op for UAS dialogs (which terminate via `hangup_with_headers`).
+    #[deprecated(note = "Use start_termination to retain stack ownership and observe completion")]
     pub async fn hangup(&self) -> Result<()> {
         self.hangup_with_headers(None).await
     }
@@ -308,6 +322,7 @@ impl InviteDialog {
     /// Role-agnostic: an unanswered UAS dialog is left alone (it ends with
     /// `reject()`), and `bye_with_headers()` handles the confirmed UAS/UAC
     /// case uniformly.
+    #[deprecated(note = "Use start_termination to retain stack ownership and observe completion")]
     pub async fn hangup_with_headers(&self, headers: Option<Vec<Header>>) -> Result<()> {
         if self.inner.can_cancel() {
             if self.role() != TransactionRole::Client {
@@ -321,6 +336,7 @@ impl InviteDialog {
 
     /// Hang up and attach a SIP `Reason` header to the BYE.
     /// No-op for UAS dialogs.
+    #[deprecated(note = "Use start_termination to retain stack ownership and observe completion")]
     pub async fn hangup_with_reason(&self, reason: String) -> Result<()> {
         self.hangup_with_headers(Some(vec![Header::Reason(reason.into())]))
             .await
@@ -339,6 +355,9 @@ impl InviteDialog {
     /// registered in the dialog layer. A challenge (401/407) is final.
     /// Once a final response arrived there is nothing to cancel: `Ok(())`.
     /// A UAS cannot send CANCEL: an error; end the INVITE with `reject()`.
+    #[deprecated(
+        note = "Use start_cancel or start_termination to retain stack ownership and observe completion"
+    )]
     pub async fn cancel(&self) -> Result<()> {
         let control = self.inner.initial_operation.lock().upgrade();
         if let Some(control) = control {
@@ -447,6 +466,7 @@ impl InviteDialog {
 
     /// Send an OPTIONS request within the dialog.
     /// No-op for UAS dialogs.
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn options(&self, headers: Option<Vec<Header>>) -> Result<Option<Response>> {
         if self.role() != TransactionRole::Client {
             return Ok(None);
@@ -459,6 +479,9 @@ impl InviteDialog {
     /// `Confirmed` is notified before sending the initial ACK, allowing an
     /// incoming BYE immediately. This method returns after the ACK attempt;
     /// local `bye()`/`hangup()` calls wait for that attempt to complete.
+    #[deprecated(
+        note = "Use DialogLayer::start_invite to retain stack ownership and observe completion"
+    )]
     pub async fn process_invite(
         &self,
         tx: &mut Transaction,
@@ -828,6 +851,7 @@ impl InviteDialog {
 
     /// Send a BYE request to terminate the dialog.
     /// Convenience alias for [`bye_with_headers`](Self::bye_with_headers).
+    #[deprecated(note = "Use start_termination to retain stack ownership and observe completion")]
     pub async fn bye(&self) -> Result<()> {
         self.bye_with_headers(None).await
     }
@@ -845,6 +869,7 @@ impl InviteDialog {
     ///
     /// Once the BYE is handed to its transaction the dialog is `Terminated`,
     /// even when an error is returned (RFC 3261 §15.1.1).
+    #[deprecated(note = "Use start_termination to retain stack ownership and observe completion")]
     pub async fn bye_with_headers(&self, headers: Option<Vec<Header>>) -> Result<()> {
         let confirmed_or_waiting_ack = self.inner.is_confirmed()
             || (self.role() == TransactionRole::Server && self.inner.waiting_ack());
@@ -876,6 +901,7 @@ impl InviteDialog {
     }
 
     /// Send a BYE request with a SIP `Reason` header.
+    #[deprecated(note = "Use start_termination to retain stack ownership and observe completion")]
     pub async fn bye_with_reason(&self, reason: String) -> Result<()> {
         self.bye_with_headers(Some(vec![Header::Reason(reason.into())]))
             .await
@@ -884,6 +910,7 @@ impl InviteDialog {
     /// Send a re-INVITE request to modify the session.
     /// Returns `DialogError` with `RequestPending` while another INVITE
     /// transaction prevents a new local INVITE (RFC 3261 §14.1).
+    #[deprecated(note = "Use start_reinvite to retain stack ownership and observe completion")]
     pub async fn reinvite(
         &self,
         headers: Option<Vec<Header>>,
@@ -906,6 +933,7 @@ impl InviteDialog {
     /// re-INVITE with glare handling (RFC 3261 §14.1): on 491 retry after a
     /// jittered backoff, up to `max_attempts` total. The original caller
     /// (Call-ID owner) waits 2.1–4.0 s; the original callee waits 0–2.0 s.
+    #[deprecated(note = "Use start_reinvite to retain stack ownership and observe completion")]
     pub async fn reinvite_with_glare_retry(
         &self,
         headers: Option<Vec<Header>>,
@@ -941,6 +969,7 @@ impl InviteDialog {
     }
 
     /// Send an UPDATE request to modify session parameters.
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn update(
         &self,
         headers: Option<Vec<Header>>,
@@ -961,6 +990,7 @@ impl InviteDialog {
     }
 
     /// Send an INFO request for mid-dialog information.
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn info(
         &self,
         headers: Option<Vec<Header>>,
@@ -981,6 +1011,7 @@ impl InviteDialog {
     }
 
     /// Send a generic in-dialog request.
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn request(
         &self,
         method: Method,
@@ -998,6 +1029,7 @@ impl InviteDialog {
     }
 
     /// Send a NOTIFY request.
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn notify(
         &self,
         headers: Option<Vec<Header>>,
@@ -1007,6 +1039,7 @@ impl InviteDialog {
     }
 
     /// Send a REFER request to transfer the call.
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn refer(
         &self,
         refer_to: impl Into<crate::sip::ReferTo>,
@@ -1019,6 +1052,7 @@ impl InviteDialog {
     }
 
     /// Send a REFER progress notification (RFC 3515).
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn notify_refer(
         &self,
         status: StatusCode,
@@ -1036,6 +1070,7 @@ impl InviteDialog {
     }
 
     /// Send a MESSAGE request within the dialog.
+    #[deprecated(note = "Use start_request to retain stack ownership and observe completion")]
     pub async fn message(
         &self,
         headers: Option<Vec<Header>>,
@@ -1059,7 +1094,28 @@ impl InviteDialog {
     // ── Incoming request handling ─────────────────────────────────────────
 
     /// Handle an incoming transaction routed to this dialog.
+    #[deprecated(
+        note = "Use start_incoming_request to retain stack ownership and observe completion"
+    )]
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
+        self.handle_admitted(tx, false).await
+    }
+
+    pub(crate) async fn handle_admitted(
+        &mut self,
+        tx: &mut Transaction,
+        sequence_admitted: bool,
+    ) -> Result<()> {
+        let result = self.handle_transaction(tx, sequence_admitted).await;
+        tx.finish_ack_dispatch();
+        result
+    }
+
+    async fn handle_transaction(
+        &mut self,
+        tx: &mut Transaction,
+        sequence_admitted: bool,
+    ) -> Result<()> {
         self.inner.bind_persistence(tx);
         if self.inner.is_terminated() && tx.original.method != Method::PRack {
             if tx.original.method != Method::Ack {
@@ -1093,11 +1149,12 @@ impl InviteDialog {
         // transaction layer. Neither participates in the dialog sequence.
         // Re-evaluate the comparison after every competing update: a failed
         // one-shot CAS must not admit a stale request or lose a newer CSeq.
-        let sequence = if matches!(tx.original.method, Method::Ack | Method::Cancel) {
-            Ok(self.inner.remote_seq.load(Ordering::Relaxed))
-        } else {
-            self.inner.admit_remote_seq(cseq, &tx.original.method)
-        };
+        let sequence =
+            if sequence_admitted || matches!(tx.original.method, Method::Ack | Method::Cancel) {
+                Ok(self.inner.remote_seq.load(Ordering::Relaxed))
+            } else {
+                self.inner.admit_remote_seq(cseq, &tx.original.method)
+            };
         if let Err(remote_seq) = sequence {
             // The receiver is the UAS of this request, regardless of who
             // originated the dialog (RFC 3261 section 12.2.2).
@@ -1125,6 +1182,12 @@ impl InviteDialog {
         // application supplies response policy, never its own CSeq gate.
         if tx.original.method == Method::Options {
             return self.handle_options(tx).await;
+        }
+        if tx.original.method == Method::Info && self.inner.waiting_ack() {
+            let (handle, rx) = TransactionHandle::new();
+            self.inner
+                .transition(DialogState::Info(self.id(), tx.original.clone(), handle));
+            return self.inner.process_transaction_handle(tx, rx).await;
         }
         if self.inner.is_confirmed() {
             // Validate before the application can change its media state or
@@ -1248,11 +1311,14 @@ impl InviteDialog {
             TransactionRole::Server => TerminatedReason::UacBye,
             TransactionRole::Client => TerminatedReason::UasBye,
         };
-        self.inner.terminate_remote_bye(
-            reason,
-            tx.original_received_at
-                .unwrap_or_else(super::lifecycle::LifecycleTime::now),
-        );
+        self.inner
+            .terminate_remote_bye(
+                reason,
+                tx.original_received_at
+                    .unwrap_or_else(super::lifecycle::LifecycleTime::now),
+                &tx.original,
+            )
+            .await?;
         tx.reply(StatusCode::OK).await?;
         Ok(())
     }

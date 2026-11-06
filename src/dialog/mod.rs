@@ -9,6 +9,7 @@ pub mod authenticate;
 pub mod client_dialog;
 pub mod dialog;
 pub mod dialog_layer;
+pub mod incoming;
 pub mod initial_operation;
 pub mod invitation;
 pub mod invite_dialog;

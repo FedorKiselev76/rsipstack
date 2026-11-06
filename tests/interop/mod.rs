@@ -11,15 +11,12 @@ mod proxy;
 mod sipp;
 use rsipstack::{
     dialog::{
-        dialog::{Dialog, DialogState, DialogStateSender},
+        dialog::{DialogState, DialogStateSender},
         dialog_layer::DialogLayer,
         invite_dialog::InviteDialog,
     },
     sip::{prelude::HeadersExt, Method, Request, Response, SipMessage, StatusCode, Uri},
-    transaction::{
-        endpoint::{MessageInspector, TransportEventInspector},
-        TransactionState, TransactionType,
-    },
+    transaction::endpoint::{MessageInspector, TransportEventInspector},
     transport::{
         tcp_listener::TcpListenerConnection, udp::UdpConnection, SipAddr, TransportEvent,
         TransportLayer,
@@ -589,38 +586,31 @@ impl Stack {
                             .required()?
                             .is_none()
                     {
-                        let d = dialogs
-                            .get_or_create_server_invite(
-                                &tx,
-                                state_sender.clone(),
-                                None,
-                                Some(contact.clone()),
-                            )
+                        let incoming = dialogs
+                            .start_incoming_invite(tx, state_sender.clone(), Some(contact.clone()))
                             .required()?;
-                        incoming_tx.send(d.clone()).required()?;
-                        Some(Dialog::Invite(d))
+                        incoming_tx.send(incoming.dialog()).required()?;
+                        let task = handler_errors.spawn("initial dialog", async move {
+                            incoming.wait().await.required()?;
+                            Ok(())
+                        });
+                        handlers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(task);
+                        continue;
                     } else {
                         None
                     };
-                    if let Some(mut dialog) = dialog {
+                    if let Some(dialog) = dialog {
                         let context = format!(
                             "dialog handler: {} {}",
                             tx.original.method,
                             tx.original.call_id_header().required()?
                         );
+                        let operation = dialog.start_incoming_request(tx).required()?;
                         let task = handler_errors.spawn(context, async move {
-                            dialog.handle(&mut tx).await.required()?;
-                            // CANCEL can finish the dialog before the non-2xx ACK.
-                            // receive() drives retransmission and cleanup timers;
-                            // dropping the transaction here would cancel them.
-                            if tx.transaction_type == TransactionType::ServerInvite
-                                && matches!(
-                                    tx.state,
-                                    TransactionState::Completed | TransactionState::Confirmed
-                                )
-                            {
-                                while tx.receive().await.is_some() {}
-                            }
+                            operation.wait().await.required()?;
                             Ok(())
                         });
                         handlers

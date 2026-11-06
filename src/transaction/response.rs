@@ -123,6 +123,7 @@ impl Transaction {
         let submission = ResponseSubmission {
             response,
             producer: Some(producer.clone()),
+            initial_owner: None,
         };
         let stop = self.endpoint_inner.shutdown_token();
         platform::spawn(async move {

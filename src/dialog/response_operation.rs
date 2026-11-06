@@ -200,6 +200,7 @@ impl ResponseReceipt {
 pub struct ResponseSubmission {
     pub(crate) response: Response,
     pub(crate) producer: Option<ResponseProducer>,
+    pub(crate) initial_owner: Option<alloc::sync::Weak<super::dialog::DialogInner>>,
 }
 impl core::ops::Deref for ResponseSubmission {
     type Target = Response;
@@ -217,6 +218,7 @@ impl ResponseSubmission {
         Self {
             response,
             producer: None,
+            initial_owner: None,
         }
     }
     pub(crate) fn event(self) -> crate::transaction::transaction::TransactionEvent {

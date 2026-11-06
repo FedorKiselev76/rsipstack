@@ -75,6 +75,9 @@ pub enum DialogCheckpointReason {
     OutgoingRequest,
     /// Local hangup/cancellation intent, before waiting for an ACK or peer.
     LocalTerminationRequested,
+    /// A BYE passed dialog validation. Its request and occurrence-time facts
+    /// can be committed with application state before the successful reply.
+    RemoteTerminationReceived,
     /// Before sending a final response to an incoming request.
     BeforeResponse,
     /// An INVITE final response was received; before its automatic ACK.

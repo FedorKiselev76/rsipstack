@@ -107,6 +107,9 @@ impl InviteDialog {
     /// inspect the request and persist a snapshot before sending. Authentication
     /// retries, when configured, can allocate additional CSeq values. Send each
     /// prepared request once, before preparing another in-dialog request.
+    #[deprecated(
+        note = "Use start_reinvite; the stack reserves CSeq and supplies checkpoints before sending"
+    )]
     pub fn prepare_reinvite(
         &self,
         headers: Option<Vec<Header>>,
@@ -126,6 +129,7 @@ impl InviteDialog {
     /// policy, while the stack owns ACK routing, caching and retransmission.
     /// Once polled, the operation runs in an owning task: dropping this awaiter
     /// does not cancel SIP processing. Use the cancellation token for CANCEL.
+    #[deprecated(note = "Use start_reinvite and observe its completion receipt")]
     pub async fn send_reinvite(
         &self,
         request: Request,

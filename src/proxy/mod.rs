@@ -349,6 +349,7 @@ impl ProxyLayer {
                         .send(TransactionEvent::RespondTracked(ResponseSubmission {
                             response: response.clone(),
                             producer: Some(producer),
+                            initial_owner: None,
                         }))
                         .map_err(signal)?;
                     receipt.wait_sent().await.map_err(signal)?;

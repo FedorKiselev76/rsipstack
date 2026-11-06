@@ -133,6 +133,12 @@ pub struct InviteOption {
     pub caller_params: Vec<crate::sip::uri::Param>,
     pub caller: crate::sip::Uri,
     pub callee: crate::sip::Uri,
+    /// Optional Request-URI distinct from the logical callee (To). Useful for
+    /// gateways that require a routing prefix without changing the called party.
+    pub request_uri: Option<crate::sip::Uri>,
+    /// Optional raw provisional-response observer for owned initial operations.
+    /// Receiving a response does not mean its extensions or SDP were accepted.
+    pub provisional_responses: Option<crate::platform::mpsc::UnboundedSender<Response>>,
     pub destination: Option<SipAddr>,
     pub content_type: Option<String>,
     pub offer: Option<Vec<u8>>,
@@ -390,7 +396,7 @@ impl DialogLayer {
             uri: opt.callee.clone(),
             params: vec![],
         };
-        let recipient = to.uri.clone();
+        let recipient = opt.request_uri.clone().unwrap_or_else(|| to.uri.clone());
 
         let from = crate::sip::typed::From {
             display_name: opt.caller_display_name.clone(),
@@ -678,6 +684,9 @@ impl DialogLayer {
     /// If credentials are provided in the options, the method will
     /// automatically handle 401/407 authentication challenges by
     /// resending the request with proper authentication headers.
+    #[deprecated(
+        note = "Use start_invite and its completion receipt; dropping a waiter must not abort signaling"
+    )]
     pub async fn do_invite(
         &self,
         opt: InviteOption,
@@ -772,6 +781,7 @@ impl DialogLayer {
     /// on the `state_sender` channel and call `remove_dialog` when received.
     /// Failure to do so will keep the dialog in the registry and cause a
     /// memory leak.
+    #[deprecated(note = "Use start_invite to observe INVITE, ACK and cancellation outcomes")]
     pub fn do_invite_async(
         self: &Arc<Self>,
         opt: InviteOption,
@@ -806,9 +816,11 @@ impl DialogLayer {
         crate::platform::JoinHandle<InviteAsyncResult>,
         Option<super::initial_operation::InitialInviteOperation>,
     )> {
+        let progress = opt.provisional_responses.clone();
         let (dialog, mut tx) = self.create_client_invite_dialog(opt, state_sender)?;
         let control = owned.then(|| super::initial_operation::InitialControl::new(dialog.clone()));
         if let Some(control) = &control {
+            *control.trace.provisional.lock() = progress;
             *dialog.inner.initial_operation.lock() = Arc::downgrade(control);
             tx.operation = Some(control.trace.clone());
             tx.force_success_ack = true;
@@ -906,7 +918,7 @@ impl DialogLayer {
                         })
                         .unwrap_or(false);
 
-                    if is_2xx {
+                    if is_2xx || (owned && resp_opt.is_some()) {
                         // The full key was registered before ACK. Do not
                         // resurrect a dialog the application already removed.
                         // RFC 6026 §7.2: keep draining the Accepted transaction
@@ -914,7 +926,11 @@ impl DialogLayer {
                         // observes forked 2xx, and detaches it from the
                         // endpoint's table). See do_invite for the rationale.
                         let confirmed_id = new_id.clone();
-                        let confirmed_tag = new_id.remote_tag.clone();
+                        let confirmed_tag = if is_2xx {
+                            new_id.remote_tag.clone()
+                        } else {
+                            String::new()
+                        };
                         let forked_dlg = dialog_clone.clone();
                         crate::platform::spawn(async move {
                             let mut seen_forks: Vec<String> = Vec::new();

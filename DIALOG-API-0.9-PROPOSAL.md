@@ -112,6 +112,15 @@ still observes final-response/ACK races. A queued cancellation before constructi
 can complete without allocating CSeq. Non-INVITE methods do not acquire fictitious
 SIP CANCEL semantics. A local wait deadline does not cancel owned work.
 
+This distinction must be prominent in the public API description and migration
+examples. Applications that previously cancelled a dialing attempt by dropping
+an INVITE future must explicitly call `start_cancel()` or, to abandon the whole
+attempt across final-response races, `start_termination()`. Retain handles for
+parallel attempts and explicitly terminate losing legs. A CANCEL 200 and the
+initial INVITE outcome remain separate observations. See the compiled
+[dialing-deadline example](MIGRATING-0.9.md#waiting-deadlines-and-explicit-cancellation).
+Retaining legacy APIs does not change their existing future-drop contract.
+
 Target result types use private construction and extensible enums. Disabled,
 not-attempted, failed and completed stages must be distinguishable. The current
 boolean attempt flags are a limited prototype, not the final stage model.

@@ -162,6 +162,8 @@ pub(crate) struct OperationTrace {
     id: OperationId,
     state: Mutex<TraceState>,
     done: CancellationToken,
+    first_send: CancellationToken,
+    pub(crate) provisional: Mutex<Option<crate::platform::mpsc::UnboundedSender<Response>>>,
     cancellation: Option<CancellationToken>,
 }
 impl OperationTrace {
@@ -177,6 +179,8 @@ impl OperationTrace {
                 admission_failure: None,
             }),
             done: CancellationToken::new(),
+            first_send: CancellationToken::new(),
+            provisional: Mutex::new(None),
             cancellation,
         })
     }
@@ -215,6 +219,7 @@ impl OperationTrace {
     }
     pub(crate) fn sent(&self) {
         self.update(|a| a.transport_accepted = true);
+        self.first_send.cancel();
     }
     pub(crate) fn acked(&self) {
         self.update(|a| a.ack_sent = true);
@@ -231,6 +236,9 @@ impl OperationTrace {
     }
     pub(crate) fn response(&self, response: &Response, origin: ResponseOrigin) {
         if response.status_code.kind() == StatusCodeKind::Provisional {
+            if let Some(sender) = self.provisional.lock().as_ref() {
+                sender.send(response.clone()).ok();
+            }
             return;
         }
         if origin != ResponseOrigin::Local
@@ -293,6 +301,7 @@ impl OperationTrace {
         });
         drop(state);
         self.done.cancel();
+        self.first_send.cancel();
     }
 }
 /// Cloneable observer; all waiters see the same completion snapshot.
@@ -302,6 +311,23 @@ pub struct DialogOperation {
     pub(crate) trace: Arc<OperationTrace>,
 }
 impl DialogOperation {
+    /// Observe the first transport-accepted request without waiting for its
+    /// final response. A terminal failure before any send is returned as an
+    /// error; dropping this observer never cancels the admitted operation.
+    pub async fn wait_first_send(&self) -> core::result::Result<OperationAttempt, OperationError> {
+        self.trace.first_send.cancelled().await;
+        let state = self.trace.state.lock();
+        if let Some(attempt) = state.attempts.iter().find(|a| a.transport_accepted) {
+            return Ok(attempt.clone());
+        }
+        Err(state
+            .completion
+            .as_ref()
+            .and_then(|c| c.result.as_ref().err())
+            .cloned()
+            .or_else(|| state.admission_failure.clone())
+            .unwrap_or(OperationError::DriverStopped))
+    }
     pub fn id(&self) -> &OperationId {
         &self.trace.id
     }

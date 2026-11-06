@@ -682,7 +682,28 @@ impl Transaction {
         } else {
             submission
         };
-        let ResponseSubmission { response, producer } = submission;
+        let ResponseSubmission {
+            response,
+            producer,
+            initial_owner,
+        } = submission;
+        if let Some(owner) = initial_owner {
+            let owner = owner
+                .upgrade()
+                .ok_or_else(|| Error::Error("incoming dialog owner stopped".into()))?;
+            let previous = self
+                .initial_dialog
+                .lock()
+                .as_ref()
+                .and_then(|d| d.upgrade());
+            if !previous.as_ref().is_some_and(|p| Arc::ptr_eq(p, &owner)) {
+                self.invite_reservation.lock().take();
+                owner.reserve_invite(self)?;
+                *self.initial_dialog.lock() = Some(Arc::downgrade(&owner));
+            }
+            owner.bind_persistence(self);
+            self.check_persistence()?;
+        }
 
         let session_timer = self.session_timer.lock().clone();
         let mut response = response;
@@ -813,6 +834,10 @@ impl Transaction {
             if producer.is_some() && reliable.is_none() {
                 dialog.initial_response_sent(resp);
             }
+            let incoming = dialog.incoming_invite.lock().upgrade();
+            if let Some(incoming) = incoming {
+                incoming.final_response(&dialog, resp);
+            }
         }
         guard.0 = None;
         let final_response = !matches!(
@@ -857,6 +882,16 @@ impl Transaction {
     }
 
     fn can_transition(&self, target: &TransactionState) -> Result<()> {
+        // A downstream branch can answer after another branch already failed.
+        // Retain the owned UAC exchange so that every late success is ACKed
+        // and its unwanted dialog is released by the dialog driver.
+        if self.transaction_type == TransactionType::ClientInvite
+            && self.force_success_ack
+            && self.state == TransactionState::Completed
+            && *target == TransactionState::Accepted
+        {
+            return Ok(());
+        }
         match (&self.state, target) {
             (&TransactionState::Nothing, &TransactionState::Calling)
             | (&TransactionState::Nothing, &TransactionState::Trying)
@@ -1125,14 +1160,13 @@ impl Transaction {
         if self.defer_success_ack && self.state == TransactionState::Accepted {
             self.invite_reservation.lock().take();
         }
-        // RFC 3261 §17.1.1.3 / RFC 6026 §7.2: ACK in Completed (3xx-6xx)
-        // immediately terminates the client transaction. ACK in Accepted
-        // (2xx) leaves the transaction in Accepted to absorb server-
-        // retransmitted 2xx duplicates per §7.2; Timer M drives the
-        // eventual transition to Terminated. Returning Ok(()) here lets
-        // the caller observe a successful ACK send without forcing a
-        // premature transition.
+        // Owned initial exchanges retain the Completed window for repeated
+        // negative finals and late successes from an abandoned branch. ACK in
+        // Accepted also leaves the transaction alive until Timer M expires.
         if self.state == TransactionState::Completed {
+            if self.force_success_ack && self.original.to_header()?.tag()?.is_none() {
+                return Ok(());
+            }
             self.transition(TransactionState::Terminated).map(|_| ())
         } else {
             debug_assert_eq!(
@@ -1589,6 +1623,15 @@ impl Transaction {
             }
         };
 
+        if self.state == TransactionState::Completed
+            && new_state == TransactionState::Completed
+            && self.force_success_ack
+            && self.original.to_header().ok()?.tag().ok()?.is_none()
+        {
+            self.last_response.replace(resp);
+            self.send_ack(connection).await.ok();
+            return None;
+        }
         self.can_transition(&new_state).ok()?;
 
         // RFC 6026 §7.2: every 2xx response received by a client INVITE in
@@ -2257,6 +2300,21 @@ impl Transaction {
         }
     }
 
+    pub(crate) fn finish_ack_dispatch(&self) {
+        self.endpoint_inner
+            .pending_ack_dispatch
+            .with_mut(|pending| {
+                pending.retain(|(_, key), token| {
+                    if key == &self.key {
+                        token.cancel();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            });
+    }
+
     fn cleanup(&mut self) {
         self.invite_reservation.lock().take();
         if self.is_cleaned_up {
@@ -2360,6 +2418,7 @@ impl Drop for AckRouteGuard {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
+        self.finish_ack_dispatch();
         if self.transaction_type == TransactionType::ServerInvite {
             if let Some(dialog) = self
                 .initial_dialog

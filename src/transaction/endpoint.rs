@@ -129,6 +129,7 @@ pub struct EndpointInner {
     /// and INVITE CSeq number: `waiting_ack` holds only a dialog's latest
     /// INVITE, and the ACK of an earlier one can arrive after it (§13.2.2.4).
     pub(crate) waiting_ack_cseq: RwMap<(DialogId, u32), TransactionKey>,
+    pub(crate) pending_ack_dispatch: RwMap<(DialogId, TransactionKey), CancellationToken>,
     incoming_sender: TransactionSender,
     incoming_receiver: Mutex<Option<TransactionReceiver>>,
     cancel_token: CancellationToken,
@@ -254,6 +255,7 @@ impl EndpointInner {
             finished_invite_acks: RwMap::new(),
             waiting_ack: RwMap::<DialogId, TransactionKey>::new(),
             waiting_ack_cseq: RwMap::new(),
+            pending_ack_dispatch: RwMap::new(),
             timer_interval: timer_interval.unwrap_or(Duration::from_millis(20)),
             cancel_token,
             incoming_sender,
@@ -389,6 +391,7 @@ impl EndpointInner {
             .record_receipt_times
             .load(core::sync::atomic::Ordering::Relaxed)
             .then(crate::dialog::lifecycle::LifecycleTime::now);
+        let mut ack_dialog = None;
         let mut key = match &msg {
             SipMessage::Request(req) => {
                 TransactionKey::from_request(req, super::key::TransactionRole::Server)?
@@ -413,9 +416,14 @@ impl EndpointInner {
                             req.cseq_header()
                                 .and_then(|c| c.seq())
                                 .ok()
-                                .and_then(|seq| self.waiting_ack_cseq.get(&(id, seq)))
+                                .and_then(|seq| {
+                                    self.waiting_ack_cseq
+                                        .get(&(id.clone(), seq))
+                                        .map(|key| (id, key))
+                                })
                         });
-                    if let Some(accepted) = accepted {
+                    if let Some((id, accepted)) = accepted {
+                        ack_dialog = Some(id);
                         key = accepted;
                     } else if key.is_legacy() {
                         let candidate = self.legacy_ack_tags.with(|m| {
@@ -588,11 +596,26 @@ impl EndpointInner {
         };
 
         if let Some(tu) = self.transactions.get(&key) {
+            // Preserve ACK-before-next-request order without blocking the
+            // endpoint on a dialog handler or storage callback.
+            let ack_key = ack_dialog.map(|id| (id, key.clone()));
+            if let Some(ack_key) = &ack_key {
+                self.pending_ack_dispatch.with_mut(|m| {
+                    m.entry(ack_key.clone())
+                        .or_insert_with(CancellationToken::new);
+                });
+            }
             if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
                 receipts.record(&msg, time);
             }
-            tu.send(TransactionEvent::Received(msg, Some(connection)))
-                .map_err(|e| Error::TransactionError(e.to_string(), key))?;
+            if let Err(error) = tu.send(TransactionEvent::Received(msg, Some(connection))) {
+                if let Some(ack_key) = ack_key {
+                    if let Some(token) = self.pending_ack_dispatch.remove(&ack_key) {
+                        token.cancel();
+                    }
+                }
+                return Err(Error::TransactionError(error.to_string(), key));
+            }
             return Ok(());
         }
         // if the transaction is not exist, create a new transaction
