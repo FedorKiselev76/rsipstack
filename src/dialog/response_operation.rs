@@ -57,6 +57,23 @@ impl ResponseAdmission {
         }
         Ok(value)
     }
+
+    /// Conditionally reserve the single final response under the same lock as
+    /// application submissions. A retired logical branch may decline to send.
+    pub(super) fn submit_final_if<T>(
+        &self,
+        send: impl FnOnce() -> core::result::Result<Option<T>, ResponseError>,
+    ) -> core::result::Result<Option<T>, ResponseError> {
+        let mut final_admitted = self.0.lock();
+        if *final_admitted {
+            return Ok(None);
+        }
+        let value = send()?;
+        if value.is_some() {
+            *final_admitted = true;
+        }
+        Ok(value)
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct ResponseProgress {

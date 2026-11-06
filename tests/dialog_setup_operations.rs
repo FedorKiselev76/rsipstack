@@ -35,7 +35,6 @@ const DEADLINE: Duration = Duration::from_secs(3);
 
 /// RustPBX currently handles this case in its initial transaction owner.
 #[tokio::test]
-#[ignore = "known gap: early remote BYE does not finish the owned initial INVITE"]
 async fn owned_early_bye_completes_the_original_invite() -> Result {
     let mut node = Node::with_owned(None, true).await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -97,10 +96,201 @@ async fn owned_early_bye_completes_the_original_invite() -> Result {
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await??;
-    let ack = node.endpoint.make_ack(&initial, &invite_final.unwrap())?;
+    let invite_final = invite_final.unwrap();
+    assert_eq!(invite_final.to_header()?, ringing.to_header()?);
+    assert!(dialog.start_response(StatusCode::OK, None, None).is_err());
+    // Lose the first 487: the owned driver must retain retransmission and ACK
+    // processing even though the dialog has already ended.
+    let repeated = response(&peer, StatusCode::RequestTerminated).await?;
+    assert_eq!(repeated.to_string(), invite_final.to_string());
+    let ack = node.endpoint.make_ack(&initial, &invite_final)?;
     peer.send_to(ack.to_string().as_bytes(), node.local).await?;
     tokio::time::timeout(DEADLINE, incoming.wait()).await??;
     assert!(dialog.state().is_terminated());
+    Ok(())
+}
+
+async fn owned_incoming_call(
+    node: &mut Node,
+    peer: &UdpSocket,
+) -> Result<(Request, rsipstack::dialog::incoming::IncomingInvite)> {
+    let mut request = node.layer.make_invite_request(&node.options(node.local)?)?;
+    request.headers.unique_push(Header::Via(
+        format!(
+            "SIP/2.0/UDP {};branch=z9hG4bK-owned-bye;rport",
+            peer.local_addr()?
+        )
+        .into(),
+    ));
+    request.headers.unique_push(Header::Contact(
+        format!("<sip:peer@{}>", peer.local_addr()?).into(),
+    ));
+    peer.send_to(request.to_string().as_bytes(), node.local)
+        .await?;
+    let incoming = tokio::time::timeout(DEADLINE, node.owned.recv())
+        .await?
+        .ok_or("missing owned INVITE")?;
+    response(peer, StatusCode::Trying).await?;
+    Ok((request, incoming))
+}
+
+fn early_bye(initial: &Request, early: &Response, peer: SocketAddr) -> Result<Request> {
+    let mut bye = initial.clone();
+    bye.method = Method::Bye;
+    bye.headers
+        .unique_push(Header::To(early.to_header()?.clone()));
+    bye.headers.unique_push(Header::CSeq(
+        format!("{} BYE", initial.cseq_header()?.seq()? + 1).into(),
+    ));
+    bye.headers.unique_push(Header::Via(
+        format!("SIP/2.0/UDP {peer};branch=z9hG4bK-owned-bye-end;rport").into(),
+    ));
+    Ok(bye)
+}
+
+#[tokio::test]
+async fn owned_early_bye_for_previous_branch_preserves_active_branch() -> Result {
+    let mut node = Node::with_owned(None, true).await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let (initial, incoming) = owned_incoming_call(&mut node, &peer).await?;
+    let previous = incoming.branch()?;
+    previous
+        .start_response(StatusCode::Ringing, None, None)?
+        .wait_sent()
+        .await?;
+    let old_early = response(&peer, StatusCode::Ringing).await?;
+    let active = incoming.branch()?;
+    active
+        .start_response(StatusCode::SessionProgress, None, None)?
+        .wait_sent()
+        .await?;
+    response(&peer, StatusCode::SessionProgress).await?;
+    let bye = early_bye(&initial, &old_early, peer.local_addr()?)?;
+    peer.send_to(bye.to_string().as_bytes(), node.local).await?;
+    let bye_ok = response(&peer, StatusCode::OK).await?;
+    assert_eq!(bye_ok.cseq_header()?.method()?, Method::Bye);
+    assert!(previous.state().is_terminated());
+    assert!(!active.state().is_terminated());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), message(&peer))
+            .await
+            .is_err()
+    );
+    let final_receipt = active.start_response(StatusCode::OK, None, None)?;
+    let accepted = response(&peer, StatusCode::OK).await?;
+    assert_eq!(
+        accepted.to_header()?.tag()?.unwrap().value(),
+        active.id().local_tag
+    );
+    let ack = node.endpoint.make_ack(&initial, &accepted)?;
+    peer.send_to(ack.to_string().as_bytes(), node.local).await?;
+    tokio::time::timeout(DEADLINE, incoming.wait()).await??;
+    final_receipt.wait_ack().await?;
+    assert!(active.state().is_confirmed());
+    Ok(())
+}
+
+#[tokio::test]
+async fn owned_early_bye_for_selected_branch_rejects_with_its_identity() -> Result {
+    let mut node = Node::with_owned(None, true).await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let (initial, incoming) = owned_incoming_call(&mut node, &peer).await?;
+    let selected = incoming.branch()?;
+    selected
+        .start_response(StatusCode::Ringing, None, None)?
+        .wait_sent()
+        .await?;
+    let early = response(&peer, StatusCode::Ringing).await?;
+    let bye = early_bye(&initial, &early, peer.local_addr()?)?;
+    peer.send_to(bye.to_string().as_bytes(), node.local).await?;
+    let rejected = response(&peer, StatusCode::RequestTerminated).await?;
+    assert_eq!(rejected.to_header()?, early.to_header()?);
+    let ack = node.endpoint.make_ack(&initial, &rejected)?;
+    peer.send_to(ack.to_string().as_bytes(), node.local).await?;
+    tokio::time::timeout(DEADLINE, incoming.wait()).await??;
+    assert!(selected.state().is_terminated());
+    assert!(incoming.dialog().state().is_terminated());
+    assert!(incoming.branch().is_err());
+    Ok(())
+}
+
+struct SuccessGate {
+    entered: CancellationToken,
+    release: CancellationToken,
+}
+#[async_trait::async_trait]
+impl DialogPersistence for SuccessGate {
+    async fn save(&self, checkpoint: DialogCheckpoint) -> rsipstack::Result<()> {
+        if checkpoint.reason == DialogCheckpointReason::BeforeResponse
+            && matches!(&checkpoint.message, Some(SipMessage::Response(response))
+                if response.status_code == StatusCode::OK
+                    && response.cseq_header()?.method()? == Method::Invite)
+        {
+            self.entered.cancel();
+            self.release.cancelled().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn owned_early_bye_does_not_replace_an_admitted_success_waiting_for_storage() -> Result {
+    let gate = Arc::new(SuccessGate {
+        entered: CancellationToken::new(),
+        release: CancellationToken::new(),
+    });
+    let mut node = Node::with_owned(Some(gate.clone()), true).await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let (initial, incoming) = owned_incoming_call(&mut node, &peer).await?;
+    let dialog = incoming.dialog();
+    dialog
+        .start_response(StatusCode::Ringing, None, None)?
+        .wait_sent()
+        .await?;
+    let early = response(&peer, StatusCode::Ringing).await?;
+    let accepted = dialog.start_response(StatusCode::OK, None, None)?;
+    tokio::time::timeout(DEADLINE, gate.entered.cancelled()).await?;
+    let bye = early_bye(&initial, &early, peer.local_addr()?)?;
+    peer.send_to(bye.to_string().as_bytes(), node.local).await?;
+    tokio::time::timeout(DEADLINE, async {
+        while !dialog.state().is_terminated() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    gate.release.cancel();
+    let mut got_bye = false;
+    let mut got_invite = false;
+    tokio::time::timeout(DEADLINE, async {
+        while !got_bye || !got_invite {
+            let (packet, _) = message(&peer).await?;
+            if let SipMessage::Response(response) = packet {
+                assert_ne!(response.status_code, StatusCode::RequestTerminated);
+                match response.cseq_header()?.method()? {
+                    Method::Bye => {
+                        assert_eq!(response.status_code, StatusCode::OK);
+                        got_bye = true;
+                    }
+                    Method::Invite if response.status_code == StatusCode::OK => {
+                        got_invite = true;
+                        let ack = node.endpoint.make_ack(&initial, &response)?;
+                        peer.send_to(ack.to_string().as_bytes(), node.local).await?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await??;
+    accepted.wait_sent().await?;
+    tokio::time::timeout(DEADLINE, incoming.wait()).await??;
+    assert!(dialog.state().is_terminated());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), message(&peer))
+            .await
+            .is_err()
+    );
     Ok(())
 }
 

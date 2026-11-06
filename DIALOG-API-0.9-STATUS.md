@@ -54,10 +54,10 @@ dialog after doing initial signaling itself. Legacy storage reconstruction remai
 explicit and conservative; unfinished initial ACK replay is still unsupported.
 A general admission cutoff/drain API and long-duration qualification remain open.
 
-Validation for this block: 744 library tests (including legacy behavior), 45
+Validation for this block: 744 library tests (including legacy behavior), 49
 public API tests and 79 documentation tests passed; one documentation test is
-ignored. The additional early-BYE gap probe below is explicitly ignored and
-fails when run directly. All-targets and Embassy checks passed. The 206-scenario PJSIP/SIPp
+ignored. The early-BYE reproducer below is now a passing regression.
+All-targets and Embassy checks passed. The 206-scenario PJSIP/SIPp
 regression suite passed with persistence disabled and enabled. Consumer package
 results: 143 media B2BUA tests; 54 signaling-router tests with two intentionally
 ignored entries; CallAPI 143 library tests with one database-dependent test
@@ -87,21 +87,26 @@ Its [borrowed incoming dispatch](https://github.com/restsend/rustpbx/blob/10c792
 and [refresh controller](https://github.com/restsend/rustpbx/blob/10c792f84a2f18b5d86063c350b2524f5a6e5a4e/src/proxy/proxy_call/sip_session/session.rs#L9464)
 make these semantic changes necessary; method renaming alone is insufficient.
 
-One concrete gap was reproduced from the
+One concrete gap was reproduced and fixed from the
 [early-BYE cleanup path](https://github.com/restsend/rustpbx/blob/10c792f84a2f18b5d86063c350b2524f5a6e5a4e/src/proxy/proxy_call/sip_session/session.rs#L1859):
-the owned incoming driver answers an early BYE but leaves the original INVITE
+the owned incoming driver answered an early BYE but left the original INVITE
 without its final response. [RFC 3261 section 15.1.2](https://www.rfc-editor.org/rfc/rfc3261.html#section-15.1.2)
-requires answering pending requests and recommends 487. The explicit ignored
-probe `owned_early_bye_completes_the_original_invite` fails with a bounded timeout:
+requires answering pending requests and recommends 487. The initial probe
+failed with a bounded timeout. It is now enabled, together with
+three additional regressions:
 
 ```sh
-cargo test --test dialog_setup_operations owned_early_bye_completes_the_original_invite -- --ignored --exact
+cargo test --test dialog_setup_operations owned_early_bye
 ```
 
-This is a known gap, not a passing regression. It must be resolved, including the
-interaction with final-response admission and logical early branches, before
-claiming complete RustPBX setup/teardown coverage. No RustPBX production behavior
-was changed by this assessment.
+The driver queues 487 through shared final-response admission and retains its
+retransmission/ACK lifetime after the early dialog ends. A previously admitted
+200, including one waiting for storage, is not replaced. BYE for an older logical
+branch terminates that branch without rejecting the active response branch.
+The tests cover both branch identities and a lost first 487. This resolves the
+reproduced gap; a complete RustPBX migration and its own suites remain necessary
+before claiming downstream compatibility. No RustPBX production behavior was
+changed by this assessment.
 
 
 ### Local responses outside dialogs

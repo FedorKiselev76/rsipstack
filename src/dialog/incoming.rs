@@ -9,7 +9,7 @@ use super::{
     dialog_layer::{DialogLayer, DialogLayerInner},
     invite_dialog::InviteDialog,
     persistence::DialogCheckpointReason,
-    response_operation::ResponseError,
+    response_operation::{ResponseError, ResponseReceipt, ResponseSubmission},
     DialogId,
 };
 use crate::{
@@ -27,6 +27,9 @@ pub struct IncomingInvite {
 pub(crate) struct IncomingInviteInner {
     layer: Weak<DialogLayerInner>,
     branches: Mutex<Vec<InviteDialog>>,
+    // Updated under shared response admission, before its command can race with
+    // another branch's BYE. Branch creation alone does not select that branch.
+    selected: Mutex<Weak<DialogInner>>,
     finished: CancellationToken,
     cancellation: CancellationToken,
     result: Mutex<Option<core::result::Result<(), super::operation::OperationError>>>,
@@ -112,6 +115,43 @@ impl IncomingInvite {
     }
 }
 impl IncomingInviteInner {
+    pub(crate) fn select_response(&self, selected: &Arc<DialogInner>) {
+        *self.selected.lock() = Arc::downgrade(selected);
+    }
+
+    pub(crate) fn finish_early_bye(
+        &self,
+        ended: &Arc<DialogInner>,
+    ) -> core::result::Result<Option<ResponseReceipt>, ResponseError> {
+        ended.initial_responses.submit_final_if(|| {
+            if !self
+                .selected
+                .lock()
+                .upgrade()
+                .is_some_and(|selected| Arc::ptr_eq(&selected, ended))
+            {
+                // BYE for an older logical early branch must not reject the
+                // active branch's INVITE exchange.
+                return Ok(None);
+            }
+            let request = ended.initial_request.lock().clone();
+            let response = ended.make_response(&request, StatusCode::RequestTerminated, None, None);
+            let (receipt, producer) = ResponseReceipt::pair();
+            ended
+                .tu_sender
+                .send(
+                    ResponseSubmission {
+                        response,
+                        producer: Some(producer),
+                        initial_owner: Some(Arc::downgrade(ended)),
+                    }
+                    .event(),
+                )
+                .map_err(|_| ResponseError::Closed)?;
+            Ok(Some(receipt))
+        })
+    }
+
     pub(crate) fn final_response(&self, selected: &Arc<DialogInner>, response: &Response) {
         if response.status_code.kind() == StatusCodeKind::Provisional {
             return;
@@ -134,6 +174,9 @@ impl DialogLayer {
     /// Consume an initial server INVITE and own its complete transaction driver.
     /// A dropped handle does not cancel the call. Answer using the dialog's
     /// `start_response`; end it using `start_termination`.
+    /// A valid early BYE for the active response branch also queues 487 for an
+    /// unanswered INVITE. An already admitted final response wins. BYE for a
+    /// previous logical branch does not reject the active branch's exchange.
     pub fn start_incoming_invite(
         self: &Arc<Self>,
         mut transaction: Transaction,
@@ -153,6 +196,7 @@ impl DialogLayer {
         let inner = Arc::new(IncomingInviteInner {
             layer: Arc::downgrade(&self.inner),
             branches: Mutex::new(vec![root.clone()]),
+            selected: Mutex::new(Arc::downgrade(&root.inner)),
             finished: CancellationToken::new(),
             cancellation: CancellationToken::new(),
             result: Mutex::new(None),

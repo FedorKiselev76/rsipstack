@@ -165,6 +165,7 @@ impl InviteDialog {
             ));
         }
         let (receipt, producer) = ResponseReceipt::pair();
+        let selects_branch = status != StatusCode::Trying;
         let response = self
             .inner
             .make_response(&self.initial_request(), status, headers, body);
@@ -181,7 +182,13 @@ impl InviteDialog {
                         }
                         .event(),
                     )
-                    .map_err(|_| ResponseError::Closed)
+                    .map_err(|_| ResponseError::Closed)?;
+                if selects_branch {
+                    if let Some(incoming) = self.inner.incoming_invite.lock().upgrade() {
+                        incoming.select_response(&self.inner);
+                    }
+                }
+                Ok(())
             })?;
         Ok(receipt)
     }
@@ -1319,7 +1326,19 @@ impl InviteDialog {
                 &tx.original,
             )
             .await?;
+        let incoming = self.inner.incoming_invite.lock().upgrade();
+        let final_response = incoming
+            .map(|incoming| incoming.finish_early_bye(&self.inner))
+            .transpose();
         tx.reply(StatusCode::OK).await?;
+        if let Some(Some(receipt)) =
+            final_response.map_err(|e| crate::Error::Error(e.to_string()))?
+        {
+            receipt
+                .wait_sent()
+                .await
+                .map_err(|e| crate::Error::Error(e.to_string()))?;
+        }
         Ok(())
     }
 

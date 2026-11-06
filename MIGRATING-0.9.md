@@ -137,6 +137,13 @@ early identity while sharing one final-response admission. Branching with 100rel
 or session timers is rejected until that extension coordination is implemented.
 Dropping these observers does not stop accepted signaling.
 
+For a valid early BYE, the owned incoming driver also completes an unanswered
+initial INVITE with 487 and retains its retransmission/ACK processing. It does
+not replace a final response already admitted by the application. With logical
+early branches, BYE for a previous branch does not reject the active response
+branch; branch selection follows admitted non-100 responses, not branch creation.
+Applications should not manually send another 487 after handing over the INVITE.
+
 ### Waiting deadlines and explicit cancellation
 
 This is a semantic migration, not a method rename. Code that abandons a legacy
