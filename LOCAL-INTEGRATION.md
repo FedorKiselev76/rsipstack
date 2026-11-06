@@ -1,5 +1,10 @@
 # Local integration of submitted PRs
 
+This document records the correctness integration baseline. In the local
+`codex/dialog-api-0.9-experiment` checkout, use
+[DIALOG-API-0.9-STATUS.md](DIALOG-API-0.9-STATUS.md) for the subsequent API
+experiment; the baseline test counts below do not qualify those later changes.
+
 This branch combines the submitted changes on upstream `main` at `895d443`.
 It is an integration checkout, not a replacement for the individual PR branches.
 
@@ -56,9 +61,10 @@ targets before ACK. PR #241 includes that dependency and checks the ordered
 422/200 checkpoints during a successful retry, rather than expecting only the
 successful response to be saved.
 
-The separate [API proposal](DIALOG-API-0.9-PROPOSAL.md) describes possible 0.9.0
-encapsulation and additive operation/barrier/restore interfaces. Those proposed
-interfaces are not implemented by this integration branch.
+The separate [API design](DIALOG-API-0.9-PROPOSAL.md) describes ownership and additive
+operation/barrier/restore contracts. Those interfaces are absent from the
+correctness integration baseline; their later experimental implementation has its
+own evidence and limitations in the status document linked above.
 
 ## Reproduce validation
 

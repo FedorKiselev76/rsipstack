@@ -179,6 +179,9 @@ pub struct Transaction {
     // Unencoded dialog routes, retained across target refresh and auth retry.
     pub(crate) dialog_route_set: Option<Vec<crate::sip::Route>>,
     successful_acks: AckCache,
+    pub(crate) operation: Option<Arc<crate::dialog::operation::OperationTrace>>,
+    response_origin: crate::dialog::operation::ResponseOrigin,
+    local_responses: Vec<Response>,
     /// Defer the first successful ACK until an application supplies its body.
     pub(crate) defer_success_ack: bool,
     pub(crate) force_success_ack: bool,
@@ -200,7 +203,7 @@ pub struct Transaction {
     pub(crate) initial_dialog: Mutex<Option<alloc::sync::Weak<crate::dialog::dialog::DialogInner>>>,
     retransmission: bool,
     is_cleaned_up: bool,
-    invite_reservation: Mutex<Option<InviteReservation>>,
+    pub(crate) invite_reservation: Mutex<Option<InviteReservation>>,
     pub(crate) session_timer:
         crate::platform::sync::Mutex<Option<Arc<crate::dialog::session_timer::SessionTimer>>>,
     pub(crate) reliable_provisional:
@@ -236,6 +239,9 @@ impl Transaction {
             last_response: None,
             last_ack: None,
             dialog_route_set: None,
+            operation: None,
+            response_origin: crate::dialog::operation::ResponseOrigin::Unknown,
+            local_responses: Vec::new(),
             successful_acks: AckCache::new(),
             defer_success_ack: false,
             force_success_ack: false,
@@ -335,6 +341,9 @@ impl Transaction {
     }
     // send client request
     pub async fn send(&mut self) -> Result<()> {
+        if let Some(operation) = &self.operation {
+            operation.attempt(&self.original);
+        }
         self.check_persistence()?;
         if !self.persistence_sent {
             let dialog = self.persistence_dialog.lock().upgrade();
@@ -345,6 +354,11 @@ impl Transaction {
                         Some(self.original.clone().into()),
                     )
                     .await?;
+                if dialog.persistence.lock().is_some() {
+                    if let Some(operation) = &self.operation {
+                        operation.saved();
+                    }
+                }
                 if dialog.is_terminated()
                     && !matches!(
                         self.original.method,
@@ -429,6 +443,13 @@ impl Transaction {
             if let Err(e) = connection.send(message, self.destination.as_ref()).await {
                 warn!(key = %self.key, error = %e, "send failed");
                 stream_failed = connection.is_stream();
+                if let Some(operation) = &self.operation {
+                    operation.failed(crate::dialog::operation::OperationError::Transport(
+                        e.to_string(),
+                    ));
+                }
+            } else if let Some(operation) = &self.operation {
+                operation.sent();
             }
         } else {
             debug!(key = %self.key, "no connection, will retry on timer");
@@ -969,11 +990,21 @@ impl Transaction {
         if let Some(ref conn) = connection {
             if let Err(e) = conn.send(ack, self.destination.as_ref()).await {
                 warn!(key = %self.key, error = %e, "ack send failed");
+                if let Some(operation) = &self.operation {
+                    operation.failed(crate::dialog::operation::OperationError::Ack(e.to_string()));
+                }
                 if self.defer_success_ack {
                     return Err(e);
                 }
+            } else if let Some(operation) = &self.operation {
+                operation.acked();
             }
         } else {
+            if let Some(operation) = &self.operation {
+                operation.failed(crate::dialog::operation::OperationError::Ack(
+                    "no connection for ACK".into(),
+                ));
+            }
             debug!(key = %self.key, "no connection for ack");
             if self.defer_success_ack {
                 return Err(Error::TransactionError(
@@ -1074,6 +1105,22 @@ impl Transaction {
     ) -> Option<Option<SipMessage>> {
         match event {
             TransactionEvent::Received(msg, connection) => {
+                // Preserve the public event enum. Endpoint-delivered messages
+                // carry their connection; locally generated responses are
+                // tracked privately. External TU injection without a connection
+                // has no verifiable peer provenance.
+                self.response_origin = if connection.is_some() {
+                    crate::dialog::operation::ResponseOrigin::Peer
+                } else if let SipMessage::Response(response) = &msg {
+                    if let Some(index) = self.local_responses.iter().position(|r| r == response) {
+                        self.local_responses.remove(index);
+                        crate::dialog::operation::ResponseOrigin::Local
+                    } else {
+                        crate::dialog::operation::ResponseOrigin::Unknown
+                    }
+                } else {
+                    crate::dialog::operation::ResponseOrigin::Unknown
+                };
                 self.last_received_at = self
                     .receipt_times
                     .as_ref()
@@ -1130,8 +1177,12 @@ impl Transaction {
         } else {
             SipMessage::Response(response)
         };
+        if let SipMessage::Response(response) = &msg {
+            self.local_responses.push(response.clone());
+        }
+        let event = TransactionEvent::Received(msg, None);
         self.tu_sender
-            .send(TransactionEvent::Received(msg, None))
+            .send(event)
             .map_err(|e| Error::TransactionError(e.to_string(), self.key.clone()))
     }
 
@@ -1468,6 +1519,18 @@ impl Transaction {
             self.last_received_at
                 .unwrap_or_else(crate::dialog::lifecycle::LifecycleTime::now),
         );
+        if let Some(operation) = &self.operation {
+            operation.response(&resp, self.response_origin);
+            if self.response_origin == crate::dialog::operation::ResponseOrigin::Local {
+                operation.failed(if resp.status_code == StatusCode::RequestTimeout {
+                    crate::dialog::operation::OperationError::Timeout
+                } else {
+                    crate::dialog::operation::OperationError::Transport(
+                        "local transport failure".into(),
+                    )
+                });
+            }
+        }
         let dialog = self.persistence_dialog.lock().upgrade();
         if let Some(dialog) = dialog {
             if resp.status_code.kind() != StatusCodeKind::Provisional
@@ -1579,6 +1642,8 @@ impl Transaction {
                                 if connection.is_stream() {
                                     return self.on_stream_send_failure();
                                 }
+                            } else if let Some(operation) = &self.operation {
+                                operation.sent();
                             }
                         } else {
                             debug!(key = %self.key, "timer A: no connection yet");

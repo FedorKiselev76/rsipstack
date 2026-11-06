@@ -343,6 +343,9 @@ pub struct DialogInner {
     pub(super) state_sender: DialogStateSender,
     pub(crate) lifecycle: Mutex<super::lifecycle::LifecycleState>,
     pub(crate) persistence: Mutex<Option<Arc<super::persistence::PersistenceRuntime>>>,
+    pub(super) owned_state: bool,
+    pub(super) interrupted: Option<super::snapshot::DialogPendingState>,
+    pub(super) operation_tail: Mutex<Option<CancellationToken>>,
     pub(crate) persistence_owner: Mutex<alloc::sync::Weak<DialogInner>>,
     pub(super) tu_sender: TransactionEventSender,
     /// RFC 7989 Session-ID state; `None` when the dialog does not participate
@@ -573,6 +576,9 @@ impl DialogInner {
             endpoint_inner,
             state_sender,
             persistence: Mutex::new(None),
+            owned_state: false,
+            interrupted: None,
+            operation_tail: Mutex::new(None),
             persistence_owner: Mutex::new(alloc::sync::Weak::new()),
             lifecycle: Mutex::new(super::lifecycle::LifecycleState::default()),
             tu_sender,
@@ -1046,8 +1052,13 @@ impl DialogInner {
         uri: crate::sip::Uri,
         contact: Option<crate::sip::headers::untyped::Contact>,
     ) {
-        let _snapshot_gate = self.state.lock();
+        let state = self.state.lock();
         self.set_remote_target_locked(uri, contact);
+        self.enqueue_checkpoint_locked(
+            &state,
+            super::persistence::DialogCheckpointReason::TargetChanged,
+            None,
+        );
     }
 
     fn set_remote_target_locked(
@@ -1543,28 +1554,24 @@ impl DialogInner {
         request: Request,
         options: Option<super::reinvite::ReinviteOptions>,
     ) -> Result<Option<Response>> {
-        let negotiation = Self::is_target_refresh(&request.method);
-        if negotiation {
-            self.begin_negotiation();
-        }
-        let result = self.send_dialog_request_inner(request, options).await;
-        if negotiation {
-            self.finish_negotiation();
-            self.checkpoint(
-                super::persistence::DialogCheckpointReason::SignalingCompleted,
-                None,
-            )
-            .await?;
-        }
-        result
+        let tx = self.create_dialog_transaction(request, options.as_ref())?;
+        self.send_owned_transaction(tx, options, None).await
     }
 
-    async fn send_dialog_request_inner(
+    pub(super) fn create_dialog_transaction(
         self: &Arc<Self>,
         request: Request,
-        options: Option<super::reinvite::ReinviteOptions>,
-    ) -> Result<Option<Response>> {
-        let method = request.method().to_owned();
+        options: Option<&super::reinvite::ReinviteOptions>,
+    ) -> Result<Transaction> {
+        self.create_dialog_transaction_reserved(request, options, None)
+    }
+
+    pub(super) fn create_dialog_transaction_reserved(
+        self: &Arc<Self>,
+        request: Request,
+        options: Option<&super::reinvite::ReinviteOptions>,
+        reservation: Option<crate::transaction::invite_usage::InviteReservation>,
+    ) -> Result<Transaction> {
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
         // RFC 5626 flow affinity: deliver in-dialog requests to the remote
         // UA over the same reliable connection the initial request used.
@@ -1575,12 +1582,89 @@ impl DialogInner {
             self.endpoint_inner.clone(),
             affinity_connection,
         );
-        tx.defer_success_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
+        tx.defer_success_ack = options.is_some_and(|o| o.answer_handler.is_some());
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         self.bind_persistence(&tx);
+        *tx.invite_reservation.lock() = reservation;
         self.reserve_invite(&tx)?;
 
         tx.dialog_route_set = Some(self.route_set.lock().clone());
+        Ok(tx)
+    }
+
+    pub(super) async fn send_owned_transaction(
+        self: &Arc<Self>,
+        tx: Transaction,
+        options: Option<super::reinvite::ReinviteOptions>,
+        order: Option<super::operation::SendOrder>,
+    ) -> Result<Option<Response>> {
+        let negotiation = Self::is_target_refresh(&tx.original.method);
+        let owned_bye = tx.operation.is_some() && tx.original.method == Method::Bye;
+        if negotiation {
+            self.begin_negotiation();
+        }
+        if owned_bye {
+            {
+                let _state = self.state.lock();
+                self.record_local_termination();
+            }
+            self.checkpoint(
+                super::persistence::DialogCheckpointReason::LocalTerminationRequested,
+                None,
+            )
+            .await?;
+            let gates = [
+                self.initial_ack.lock().clone(),
+                self.reinvite_ack.lock().clone(),
+            ];
+            for gate in gates.into_iter().flatten() {
+                gate.done.cancelled().await;
+                if !gate.completed.load(Ordering::SeqCst) {
+                    return Err(crate::Error::Error("INVITE ACK was interrupted".into()));
+                }
+            }
+        }
+        let result = self.send_dialog_request_inner(tx, options, order).await;
+        if negotiation {
+            self.finish_negotiation();
+            self.checkpoint(
+                super::persistence::DialogCheckpointReason::SignalingCompleted,
+                None,
+            )
+            .await?;
+        }
+        if owned_bye {
+            // Snapshotting the terminal checkpoint also reads identity. Do not
+            // retain the temporary identity guard across transition().
+            let id = self.id.lock().clone();
+            let reason = match self.role {
+                TransactionRole::Client => TerminatedReason::UacBye,
+                TransactionRole::Server => TerminatedReason::UasBye,
+            };
+            self.transition(DialogState::Terminated(id, reason));
+            self.checkpoint(super::persistence::DialogCheckpointReason::Terminated, None)
+                .await?;
+        }
+        result
+    }
+
+    async fn send_dialog_request_inner(
+        self: &Arc<Self>,
+        mut tx: Transaction,
+        options: Option<super::reinvite::ReinviteOptions>,
+        order: Option<super::operation::SendOrder>,
+    ) -> Result<Option<Response>> {
+        let method = tx.original.method.clone();
+        let operation = tx.operation.clone();
+        if let Some(previous) = order.as_ref().and_then(|order| order.previous.as_ref()) {
+            previous.cancelled().await;
+        }
+        if operation.is_some() && self.is_terminated() && method != Method::Bye {
+            if let Some(operation) = &operation {
+                operation.failed(super::operation::OperationError::DialogEnded);
+            }
+            return Err(crate::Error::Error("dialog ended before send".into()));
+        }
         let need_fallback_retry;
         let mut send_error = None;
         match tx.send().await {
@@ -1697,6 +1781,8 @@ impl DialogInner {
             }
         }
 
+        drop(order); // Admit the next first send; responses may overlap.
+
         let mut cancel_watch = options
             .as_ref()
             .map(|o| super::reinvite::RequestCancellation::new(&tx, Some(o.cancellation.clone())));
@@ -1809,6 +1895,10 @@ impl DialogInner {
                             break;
                         }
                         if let Some(cred) = &self.credential {
+                            let retry_order = operation.as_ref().map(|_| self.reserve_send_order());
+                            if let Some(order) = &retry_order {
+                                order.wait().await;
+                            }
                             let new_seq = match method {
                                 crate::sip::Method::Cancel => self.get_local_seq(),
                                 _ => self.increment_local_seq(),
@@ -1820,6 +1910,7 @@ impl DialogInner {
                             self.bind_persistence(&tx);
                             self.reserve_invite(&tx)?;
                             tx.send().await?;
+                            drop(retry_order);
                             cancel_watch = options.as_ref().map(|o| {
                                 super::reinvite::RequestCancellation::new(
                                     &tx,
@@ -1855,11 +1946,20 @@ impl DialogInner {
                             .as_ref()
                             .is_some_and(|o| o.cancellation.is_cancelled())
                         {
+                            let retry_order = operation
+                                .as_ref()
+                                .filter(|_| resp.status_code.code() == 422)
+                                .map(|_| self.reserve_send_order());
+                            if let Some(order) = &retry_order {
+                                order.wait().await;
+                            }
                             if let Some(next) = timer.retry(self, &tx, &resp, &mut timer_retries)? {
                                 tx = next;
+                                tx.operation = operation.clone();
                                 self.reserve_invite(&tx)?;
                                 auth = AuthRetry::new();
                                 tx.send().await?;
+                                drop(retry_order);
                                 cancel_watch = options.as_ref().map(|o| {
                                     super::reinvite::RequestCancellation::new(
                                         &tx,
@@ -1919,8 +2019,9 @@ impl DialogInner {
                                         None,
                                         None,
                                     );
+                                    let id = self.id.lock().clone();
                                     self.transition(DialogState::Terminated(
-                                        self.id.lock().clone(),
+                                        id,
                                         TerminatedReason::UacOther(StatusCode::NotAcceptableHere),
                                     ));
                                     if let Some(gate) = &gate {
@@ -2118,14 +2219,15 @@ impl DialogInner {
         }
     }
 
-    /// Capture a single revision. Mutate dialogs through their methods; direct
-    /// writes to DialogInner public fields bypass these synchronization guarantees.
+    /// Capture routing and protocol state at one coherent revision for changes
+    /// made through dialog methods. Direct writes to legacy public fields do
+    /// not participate in this synchronization and bypass that guarantee.
     pub fn snapshot(&self) -> DialogSnapshot {
         let state_guard = self.state.lock();
         self.snapshot_locked(&state_guard)
     }
 
-    pub(crate) fn snapshot_locked(&self, state_guard: &DialogState) -> DialogSnapshot {
+    pub fn snapshot_locked(&self, state_guard: &DialogState) -> DialogSnapshot {
         let usage = self.invite_usage.lock();
         let lifecycle = self.lifecycle.lock();
         let id = self.id.lock().clone();
@@ -2147,20 +2249,31 @@ impl DialogInner {
             | DialogState::Options(_, _, _) => DialogSnapshotState::Confirmed,
         };
 
+        let mut pending = super::snapshot::DialogPendingState {
+            local_invite: usage.client_pending,
+            remote_invite: usage.server_pending,
+            remote_invite_awaiting_ack: usage.server_waiting_ack != 0,
+            initial_ack: lifecycle.pending_initial_ack,
+            negotiations: lifecycle.negotiations,
+            operations: lifecycle.operations,
+            remote_termination: lifecycle.pending_remote_bye && !state_guard.is_terminated(),
+            local_termination: lifecycle.emitted & 2 != 0 && !state_guard.is_terminated(),
+        };
+        if let Some(saved) = &self.interrupted {
+            pending.local_invite |= saved.local_invite;
+            pending.remote_invite |= saved.remote_invite;
+            pending.remote_invite_awaiting_ack |= saved.remote_invite_awaiting_ack;
+            pending.initial_ack |= saved.initial_ack;
+            pending.local_termination |= saved.local_termination;
+            pending.remote_termination |= saved.remote_termination;
+            pending.negotiations = pending.negotiations.saturating_add(saved.negotiations);
+            pending.operations = pending.operations.saturating_add(saved.operations);
+        }
         DialogSnapshot {
             runtime: super::snapshot::DialogSnapshotRuntime {
                 revision: lifecycle.revision + usage.revision,
                 lifecycle: lifecycle.facts.clone(),
-                pending: super::snapshot::DialogPendingState {
-                    local_invite: usage.client_pending,
-                    remote_invite: usage.server_pending,
-                    remote_invite_awaiting_ack: usage.server_waiting_ack != 0,
-                    initial_ack: lifecycle.pending_initial_ack,
-                    negotiations: lifecycle.negotiations,
-                    remote_termination: lifecycle.pending_remote_bye
-                        && !state_guard.is_terminated(),
-                    local_termination: lifecycle.emitted & 2 != 0 && !state_guard.is_terminated(),
-                },
+                pending,
             },
             state,
 
@@ -2189,6 +2302,16 @@ impl DialogInner {
         state_sender: DialogStateSender,
         tu_sender: TransactionEventSender,
     ) -> Result<Option<Self>> {
+        Self::restore_snapshot_inner(snapshot, endpoint_inner, state_sender, tu_sender, false)
+    }
+
+    pub(super) fn restore_snapshot_inner(
+        snapshot: DialogSnapshot,
+        endpoint_inner: EndpointInnerRef,
+        state_sender: DialogStateSender,
+        tu_sender: TransactionEventSender,
+        termination_only: bool,
+    ) -> Result<Option<Self>> {
         if snapshot.state != DialogSnapshotState::Confirmed {
             warn!(
                 dialog_id = %snapshot.id,
@@ -2198,7 +2321,7 @@ impl DialogInner {
             return Ok(None);
         }
 
-        if !snapshot.runtime.pending.is_empty() {
+        if !termination_only && !snapshot.runtime.pending.is_empty() {
             return Err(crate::Error::Error("dialog snapshot contains unfinished signaling; application recovery policy is required".into()));
         }
 
@@ -2270,6 +2393,9 @@ impl DialogInner {
             endpoint_inner,
             state_sender,
             persistence: Mutex::new(None),
+            owned_state: false,
+            interrupted: termination_only.then(|| snapshot.runtime.pending.clone()),
+            operation_tail: Mutex::new(None),
             persistence_owner: Mutex::new(alloc::sync::Weak::new()),
             lifecycle: Mutex::new(lifecycle),
             tu_sender,
@@ -2379,7 +2505,7 @@ impl DialogInner {
         lifecycle.revision += 1;
     }
 
-    pub(crate) fn finish_negotiation(&self) {
+    pub fn finish_negotiation(&self) {
         let _snapshot_gate = self.state.lock();
         let mut lifecycle = self.lifecycle.lock();
         lifecycle.negotiations -= 1;
@@ -2846,8 +2972,11 @@ impl Dialog {
         }
     }
 
-    /// Expose a safe hook to refresh the remote target URI/Contact after
-    /// receiving responses such as 200 OK.
+    /// Update the target through the same snapshot gate as protocol changes.
+    /// If persistence is enabled, queues a checkpoint before returning. Await
+    /// the dialog's persistence barrier to observe its commit; subsequent
+    /// protected sends also wait behind this write. This does not validate an
+    /// application's target-selection policy.
     pub fn set_remote_target(
         &self,
         uri: crate::sip::Uri,

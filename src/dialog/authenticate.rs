@@ -363,6 +363,7 @@ pub async fn handle_client_authenticate(
     );
     new_tx.destination = tx.destination.clone();
     new_tx.dialog_route_set = tx.dialog_route_set.clone();
+    new_tx.operation = tx.operation.clone();
     Ok(new_tx)
 }
 

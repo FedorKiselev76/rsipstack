@@ -896,7 +896,7 @@ impl DialogLayer {
             .and_then(|c| c.typed().ok().map(|ct| ct.uri))
             .or(Some(opt.contact));
 
-        let dlg_inner = DialogInner::new(
+        let mut dlg_inner = DialogInner::new(
             TransactionRole::Client,
             id.clone(),
             request.clone(),
@@ -906,6 +906,7 @@ impl DialogLayer {
             local_contact,
             tx.tu_sender.clone(),
         )?;
+        dlg_inner.owned_state = true;
 
         if let Some(destination) = &tx.destination {
             let uri = destination.clone().into();

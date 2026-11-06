@@ -87,6 +87,12 @@ impl InviteDialog {
             .map(|runtime| runtime.status.lock().clone())
     }
 
+    /// Capture a cutoff of accepted persistence work. Later writes do not extend
+    /// it. A storage callback must not await its own dialog's barrier.
+    pub fn persistence_barrier(&self) -> super::persistence::PersistenceBarrier {
+        self.inner.persistence_barrier()
+    }
+
     pub fn snapshot(&self) -> super::dialog::DialogSnapshot {
         self.inner.snapshot()
     }
