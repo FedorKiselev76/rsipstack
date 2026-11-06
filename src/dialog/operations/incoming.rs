@@ -396,7 +396,13 @@ impl Dialog {
         let guard = IncomingRequestGuard(trace.clone());
         platform::spawn(async move {
             let _guard = guard;
-            let result = dialog.handle(&mut transaction).await;
+            let result = match &mut dialog {
+                Dialog::Invite(dialog) => dialog.handle_admitted(&mut transaction, false).await,
+                Dialog::ServerSubscription(dialog) => dialog.handle(&mut transaction).await,
+                Dialog::ClientSubscription(dialog) => dialog.handle(&mut transaction).await,
+                Dialog::ServerPublication(dialog) => dialog.handle(&mut transaction).await,
+                Dialog::ClientPublication(dialog) => dialog.handle(&mut transaction).await,
+            };
             *trace.result.lock() =
                 Some(result.map_err(|e| super::operation::OperationError::Protocol(e.to_string())));
             trace.done.cancel();

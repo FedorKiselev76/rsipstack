@@ -122,3 +122,6 @@ required-features = ["platform-tokio"]
 name = "prack_probe"
 path = "examples/prack_probe.rs"
 required-features = ["platform-tokio"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rsipstack_no_legacy)'] }

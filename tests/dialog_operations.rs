@@ -1,7 +1,7 @@
 //! Exercise owned-operation contracts through real UDP and public API.
 #![cfg(feature = "platform-tokio")]
 use rsipstack::{
-    dialog::{
+    dialog::v2managed::{
         authenticate::Credential,
         dialog::{Dialog, DialogSnapshot, DialogSnapshotState},
         dialog_layer::DialogLayer,
@@ -95,7 +95,10 @@ impl Call {
         .runtime(DialogSnapshotRuntime::default())
         .build()?;
         let (states, _events) = layer.new_dialog_state_channel();
-        layer.restore_from_snapshot_with_credential(snapshot, states, credential)?;
+        assert!(matches!(
+            layer.restore_from_snapshot_detailed(snapshot, states, credential)?,
+            rsipstack::dialog::v2managed::RestoreOutcome::Restored(_)
+        ));
         let Some(Dialog::Invite(dialog)) = layer.get_dialog(&id) else {
             panic!("missing restored dialog")
         };
@@ -477,7 +480,7 @@ async fn interrupted_recovery_only_sends_fresh_bye_and_retains_evidence() -> Res
     let (states, _) = layer.new_dialog_state_channel();
     assert!(matches!(
         layer.restore_from_snapshot_detailed(snapshot.clone(), states.clone(), None)?,
-        rsipstack::dialog::recovery::RestoreOutcome::RecoveryRequired(_)
+        rsipstack::dialog::v2managed::recovery::RestoreOutcome::RecoveryRequired(_)
     ));
     let mut missing_initial_ack = snapshot.clone();
     missing_initial_ack.runtime.pending.initial_ack = true;
@@ -518,11 +521,11 @@ async fn interrupted_recovery_only_sends_fresh_bye_and_retains_evidence() -> Res
 
 struct MissingAnswer;
 #[async_trait::async_trait]
-impl rsipstack::dialog::reinvite::InviteAnswerHandler for MissingAnswer {
+impl rsipstack::dialog::v2managed::reinvite::InviteAnswerHandler for MissingAnswer {
     async fn answer(
         &self,
         _: rsipstack::sip::Response,
-    ) -> rsipstack::Result<rsipstack::dialog::reinvite::AckBody> {
+    ) -> rsipstack::Result<rsipstack::dialog::v2managed::reinvite::AckBody> {
         Err(rsipstack::Error::Error(
             "application ended before answering".into(),
         ))
@@ -530,8 +533,8 @@ impl rsipstack::dialog::reinvite::InviteAnswerHandler for MissingAnswer {
     fn fallback_answer(
         &self,
         response: &rsipstack::sip::Response,
-    ) -> rsipstack::dialog::reinvite::AckBody {
-        rsipstack::dialog::reinvite::AckBody::sdp(
+    ) -> rsipstack::dialog::v2managed::reinvite::AckBody {
+        rsipstack::dialog::v2managed::reinvite::AckBody::sdp(
             String::from_utf8_lossy(&response.body)
                 .replace("m=audio 9000", "m=audio 0")
                 .into_bytes(),

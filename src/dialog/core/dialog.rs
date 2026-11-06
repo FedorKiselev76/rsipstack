@@ -79,7 +79,7 @@ impl TransactionCommand {
 
 #[derive(Clone, Debug)]
 pub struct TransactionHandle {
-    sender: TransactionCommandSender,
+    pub(super) sender: TransactionCommandSender,
     pub(super) control: Arc<super::reinvite::HandleControl>,
 }
 
@@ -121,30 +121,6 @@ impl TransactionHandle {
                 })
         })?;
         Ok(receipt)
-    }
-
-    #[deprecated(note = "Use start_response and wait_sent to observe response transmission")]
-    pub async fn reply(
-        &self,
-        status: StatusCode,
-    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
-        self.respond(status, None, None).await
-    }
-
-    #[deprecated(note = "Use start_response and wait_sent to observe response transmission")]
-    pub async fn respond(
-        &self,
-        status: StatusCode,
-        headers: Option<Vec<crate::sip::Header>>,
-        body: Option<Vec<u8>>,
-    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
-        self.sender
-            .send(TransactionCommand::Respond {
-                status,
-                headers,
-                body,
-            })
-            .await
     }
 }
 
@@ -2157,7 +2133,7 @@ impl DialogInner {
                     // INVITE's ACK, including an offer answered in that ACK.
                     if let Err(error) = timer_result {
                         super::invite_dialog::InviteDialog::from_inner(self.clone())
-                            .bye()
+                            .send_bye_headers(None)
                             .await
                             .ok();
                         return Err(error);
@@ -2318,7 +2294,7 @@ impl DialogInner {
         if self.owned_state {
             self.termination_timeout.store(true, Ordering::SeqCst);
             let dialog = super::invite_dialog::InviteDialog::from_inner(self.clone());
-            match dialog.start_termination(Default::default()) {
+            match dialog.admit_termination(Default::default()) {
                 Ok(operation) => {
                     if let Err(error) = operation.wait().await.signaling_result() {
                         warn!(%error, "owned termination after missing ACK failed");
@@ -3066,18 +3042,6 @@ impl Dialog {
         }
     }
 
-    #[deprecated(
-        note = "Use start_incoming_request to admit requests before asynchronous dispatch"
-    )]
-    pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
-        match self {
-            Dialog::Invite(d) => d.handle(tx).await,
-            Dialog::ServerSubscription(d) => d.handle(tx).await,
-            Dialog::ClientSubscription(d) => d.handle(tx).await,
-            Dialog::ServerPublication(d) => d.handle(tx).await,
-            Dialog::ClientPublication(d) => d.handle(tx).await,
-        }
-    }
     pub fn on_remove(&self) {
         match self {
             Dialog::Invite(d) => {
@@ -3095,23 +3059,6 @@ impl Dialog {
             Dialog::ClientPublication(d) => {
                 d.inner.cancel_token.cancel();
             }
-        }
-    }
-
-    pub async fn hangup(&self) -> Result<()> {
-        self.hangup_with_headers(None).await
-    }
-
-    pub async fn hangup_with_headers(
-        &self,
-        headers: Option<Vec<crate::sip::Header>>,
-    ) -> Result<()> {
-        match self {
-            Dialog::Invite(d) => d.hangup_with_headers(headers).await,
-            Dialog::ServerSubscription(d) => d.unsubscribe_with_headers(headers).await,
-            Dialog::ClientSubscription(d) => d.unsubscribe_with_headers(headers).await,
-            Dialog::ServerPublication(d) => d.close_with_headers(headers).await,
-            Dialog::ClientPublication(d) => d.close_with_headers(headers).await,
         }
     }
 
@@ -3141,50 +3088,6 @@ impl Dialog {
             Dialog::ClientSubscription(d) => d.inner.set_remote_target(uri, contact),
             Dialog::ServerPublication(d) => d.inner.set_remote_target(uri, contact),
             Dialog::ClientPublication(d) => d.inner.set_remote_target(uri, contact),
-        }
-    }
-
-    pub async fn request(
-        &self,
-        method: crate::sip::Method,
-        headers: Option<Vec<crate::sip::Header>>,
-        body: Option<Vec<u8>>,
-    ) -> Result<Option<crate::sip::Response>> {
-        match self {
-            Dialog::Invite(d) => d.request(method, headers, body).await,
-            Dialog::ServerSubscription(d) => d.request(method, headers, body).await,
-            Dialog::ClientSubscription(d) => d.request(method, headers, body).await,
-            Dialog::ServerPublication(d) => d.request(method, headers, body).await,
-            Dialog::ClientPublication(d) => d.request(method, headers, body).await,
-        }
-    }
-
-    pub async fn refer(
-        &self,
-        refer_to: impl Into<crate::sip::ReferTo>,
-        headers: Option<Vec<crate::sip::Header>>,
-        body: Option<Vec<u8>>,
-    ) -> Result<Option<crate::sip::Response>> {
-        match self {
-            Dialog::Invite(d) => d.refer(refer_to, headers, body).await,
-            Dialog::ServerSubscription(d) => d.refer(refer_to, headers, body).await,
-            Dialog::ClientSubscription(d) => d.refer(refer_to, headers, body).await,
-            Dialog::ServerPublication(d) => d.refer(refer_to, headers, body).await,
-            Dialog::ClientPublication(d) => d.refer(refer_to, headers, body).await,
-        }
-    }
-
-    pub async fn message(
-        &self,
-        headers: Option<Vec<crate::sip::Header>>,
-        body: Option<Vec<u8>>,
-    ) -> Result<Option<crate::sip::Response>> {
-        match self {
-            Dialog::Invite(d) => d.message(headers, body).await,
-            Dialog::ServerSubscription(d) => d.message(headers, body).await,
-            Dialog::ClientSubscription(d) => d.message(headers, body).await,
-            Dialog::ServerPublication(d) => d.message(headers, body).await,
-            Dialog::ClientPublication(d) => d.message(headers, body).await,
         }
     }
 }

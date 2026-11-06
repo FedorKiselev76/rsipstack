@@ -27,6 +27,52 @@ origin and ACK status. Storage, PRACK and session timers are disabled. This is a
 bounded signaling demonstration, not a PJSIP/SIPp interoperability run, RTP test,
 durable storage adapter or production graceful-shutdown implementation.
 
+## API generation boundary
+
+The `codex/dialog-api-isolation` work separates the compatibility interface from
+`dialog::v2managed`, retaining the familiar module structure on the new side:
+`v2managed::invite_dialog::InviteDialog` and
+`v2managed::dialog_layer::DialogLayer`. Existing public imports remain valid.
+Both APIs are included in ordinary builds, with or without default Cargo features.
+
+- `core/` holds shared protocol handling and registry/state machinery. Original
+  module paths load these files for compatibility; the SIP implementation is not
+  duplicated.
+- `operations/` owns request, initial INVITE, incoming, response and termination
+  drivers. Internal session timers and re-INVITE bridges use this executor and
+  response receipts, not deprecated signaling methods.
+- `legacy/` contains borrowed signaling methods, compatibility conversions and
+  initial-INVITE cancellation-on-drop policy. `client_dialog.rs` and
+  `server_dialog.rs` are retained unchanged from the experiment's base.
+- `v2managed/` exposes separate, encapsulated handles. Event responders and states
+  nested in completion results cannot expose legacy operations. Both layers use
+  the same protocol engine but have distinct registries and live handles.
+
+The legacy adapter retains the guard against invoking the original operation
+experiment on externally mutable `DialogInner` values. Managed handles are only
+created/restored by their own layer; their executor does not select an old/new
+mode. Raw legacy state still has its historical missing-ACK teardown policy in
+the shared protocol code. This remaining compatibility rule is not a second
+transaction engine and is covered by the legacy missing-ACK regressions.
+
+The exact pre-experiment upstream versions of the old files could not simply
+replace the shared implementation: doing so would remove already implemented
+protocol, persistence and extension fixes. Compatibility wrappers were retained
+and their protocol dependencies remain shared instead.
+
+The boundary audit script excludes the legacy adapter using an internal cfg and
+runs the managed request and incoming-dialog tests. Default library regressions
+continue to exercise old-only behavior. Consumer migration branches are separate
+from ordinary working directories; their notes pin the tested stack commit.
+
+Validation of the separation block: 744 library tests, 84 external public-API
+tests, 86 documentation tests (one ignored), and all 206 PJSIP/SIPp regression
+scenarios passed. Interoperability was run with persistence checkpoints enabled.
+All-targets, Embassy and ordinary no-default-features library builds passed.
+The internal no-legacy audit passed 12 public tests. The migrated B2BUA passed
+143 library tests; CallAPI passed 143 (one ignored), and the router passed 54
+(two opt-in load tests ignored). These are local checks, not production validation.
+
 ## Verified in this working tree
 
 ### Incoming ownership and migration guards

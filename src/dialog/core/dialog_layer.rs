@@ -683,7 +683,7 @@ impl DialogLayer {
             let inner = Arc::new(inner);
             inner.configure_persistence(self.inner.persistence_config.lock().clone());
             super::invite_dialog::InviteDialog::from_inner(inner)
-                .start_request(crate::sip::Method::Bye, headers, None)
+                .admit_request(crate::sip::Method::Bye, headers, None)
                 .map_err(|e| crate::Error::Error(e.to_string()))
         })();
         match admitted {

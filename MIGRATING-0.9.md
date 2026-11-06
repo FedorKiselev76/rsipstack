@@ -195,3 +195,66 @@ With persistence enabled, a validated remote BYE is included in a
 `RemoteTerminationReceived` checkpoint before the terminal checkpoint and its
 notifications. Both writes complete before the BYE response is sent. Application
 billing and Reason-header policy remain in the persistence adapter.
+
+
+## Choosing a dialog API without changing existing callers
+
+This experimental separation does not require renaming existing imports.
+`rsipstack::dialog::invite_dialog::InviteDialog`, `dialog_layer::DialogLayer`,
+and the deprecated Client/Server wrappers keep their existing public paths.
+Ordinary builds include both generations, including builds made with
+`--no-default-features`. The snapshot schema migration described above is a
+separate, previously proposed 0.9 change; the namespace separation does not
+undo or add to that storage migration.
+
+New INVITE applications can use:
+
+```rust,no_run
+use rsipstack::dialog::v2managed::{
+    invite_dialog::InviteDialog,
+    termination::TerminationOptions,
+};
+
+async fn end_call(dialog: &InviteDialog) -> Result<(), Box<dyn std::error::Error>> {
+    let operation = dialog.start_termination(TerminationOptions::default())?;
+    let completion = operation.wait().await;
+    completion.signaling_result().map_err(Clone::clone)?;
+    Ok(())
+}
+```
+
+Use `v2managed::dialog_layer::DialogLayer` to create or restore managed dialogs.
+Create state channels with `new_dialog_state_channel()` or
+`v2managed::dialog::dialog_state_channel()`. The sender is a subscription token
+for the stack, not an application event injection interface. Applications that
+combine notifications should receive them into their own queues or event loops.
+No forwarding task is added by the stack's channel wrapper.
+
+The managed dialog, layer, response handle, events and operation completions
+hide compatibility handles and mutable live state. They have no `Deref`,
+`AsRef` or public conversion into the old interface. `Request`, `Response`,
+configuration and snapshot values remain ordinary owned data. A received
+request is answered through `TransactionHandle::start_response`; its receipt
+separately observes transmission and the matching ACK.
+
+Migrate call creation and all handling for those calls together. Existing calls
+can continue through the old layer while newly selected calls use a managed
+layer. Do not assign one live dialog to two owners. Snapshot restoration is a
+recovery boundary, not a way to convert an active handle between interfaces.
+Only an eligible, quiescent snapshot can resume a confirmed dialog.
+
+Dropping a managed operation or its waiter does not cancel SIP work. Translate
+application deadlines and losing fork policy into explicit `start_termination`
+or initial-operation cancellation. Existing borrowed-future cancellation
+behavior remains in the old adapter.
+
+The managed facade currently covers INVITE dialogs and their extensions,
+including re-INVITE bridging, PRACK/100rel and session timers. Registration,
+SUBSCRIBE and PUBLISH retain their existing interfaces; they have not been
+silently mapped to incomplete managed handles.
+
+For maintainers, `bash scripts/check-dialog-api-boundary.sh` builds and runs
+managed public tests with the internal `rsipstack_no_legacy` cfg. This is an
+architectural audit, not a Cargo feature or a supported deployment option.
+Consumers do not need to set it. CI runs the audit independently of ordinary
+legacy/managed compatibility tests.

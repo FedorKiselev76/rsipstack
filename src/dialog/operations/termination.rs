@@ -155,13 +155,10 @@ impl InviteDialog {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn start_termination(
+    pub(crate) fn admit_termination(
         &self,
         options: TerminationOptions,
     ) -> core::result::Result<TerminationOperation, AdmissionError> {
-        if !self.inner.owned_state {
-            return Err(AdmissionError::ExternallyOwnedState);
-        }
         let mut admitted = self.inner.termination.lock();
         if let Some(operation) = &*admitted {
             return Ok(operation.clone());

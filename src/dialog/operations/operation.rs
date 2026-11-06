@@ -378,7 +378,7 @@ impl Drop for SendOrder {
 impl InviteDialog {
     /// Admit an owned command. CSeq and the final request are allocated by the
     /// driver, then exposed to the optional persistence checkpoint before send.
-    pub fn start_request(
+    pub(crate) fn admit_request(
         &self,
         method: Method,
         headers: Option<Vec<Header>>,
@@ -394,7 +394,7 @@ impl InviteDialog {
         }
         self.admit_operation(method, headers, body, None, false)
     }
-    pub fn start_reinvite(
+    pub(crate) fn admit_reinvite(
         &self,
         headers: Option<Vec<Header>>,
         body: Option<Vec<u8>>,
@@ -412,7 +412,7 @@ impl InviteDialog {
     /// target, after the matching ACK; never revives the session. A completion
     /// can authorize this cleanup once and only on its original live instance.
     /// Normal BYE does not automatically adopt this application cleanup policy.
-    pub fn start_late_answer_cleanup(
+    pub(crate) fn admit_late_answer_cleanup(
         &self,
         completion: &OperationCompletion,
         headers: Option<Vec<Header>>,
@@ -453,9 +453,6 @@ impl InviteDialog {
         options: Option<ReinviteOptions>,
         late_cleanup: bool,
     ) -> core::result::Result<DialogOperation, AdmissionError> {
-        if !self.inner.owned_state {
-            return Err(AdmissionError::ExternallyOwnedState);
-        }
         if headers.as_ref().is_some_and(|headers| {
             headers.iter().any(|h| {
                 [

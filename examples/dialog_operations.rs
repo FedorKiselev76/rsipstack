@@ -7,12 +7,9 @@
 //! Persistence, PRACK and session timers are disabled.
 
 use rsipstack::{
-    dialog::{
-        dialog_layer::DialogLayer,
-        invitation::InviteOption,
-        operation::{DialogOperation, OperationCompletion, ResponseOrigin},
-        reinvite::ReinviteOptions,
-        termination::TerminationOptions,
+    dialog::v2managed::{
+        DialogLayer, DialogOperation, InviteOption, OperationCompletion, ReinviteOptions,
+        ResponseOrigin, TerminationOptions,
     },
     sip::{Header, HeadersExt, Method, SipMessage, StatusCode},
     transaction::{endpoint::EndpointInnerRef, EndpointBuilder},
