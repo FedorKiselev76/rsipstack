@@ -23,6 +23,12 @@
   Applications using strings as identity keys should retain the three fields
   and use `get_dialog(&DialogId)` instead.
 
+- Both original UAC and UAS INVITE dialogs now reply `500` to incoming
+  requests with a lower remote CSeq (RFC 3261 section 12.2.2). Previously
+  UAS dialogs silently discarded them. Rejected requests do not reach the
+  application or change the remote sequence/target. ACK and CANCEL remain
+  exempt from dialog sequence advancement. Public signatures are unchanged.
+
 ## 0.8.1
 
 Fourteen fixes and additions merged (#223–#236).
