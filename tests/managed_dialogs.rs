@@ -5,8 +5,9 @@ use rsipstack::{
     dialog::v2managed::{
         dialog_layer::DialogLayer,
         events::{DialogEvent, DialogNotification},
-        DialogCheckpoint, DialogCheckpointReason, DialogPersistence, DialogPersistenceConfig,
-        DialogSnapshot, DialogSnapshotState, SessionTimerConfig,
+        AdmissionError, DialogCheckpoint, DialogCheckpointReason, DialogPersistence,
+        DialogPersistenceConfig, DialogSnapshot, DialogSnapshotState, InviteOption,
+        SessionTimerConfig,
     },
     sip::{Header, HeadersExt, Method, Request, Response, SipMessage, StatusCode},
     transaction::{
@@ -141,6 +142,34 @@ async fn managed_early_bye_finishes_the_owned_invite_and_retires_the_registry() 
     layer.remove_dialog(&dialog.id());
     assert!(layer.is_empty());
     Ok(())
+}
+
+#[test]
+fn start_invite_checks_admission_after_converting_options() {
+    struct CloseOnConvert<'a>(&'a DialogLayer);
+
+    impl From<CloseOnConvert<'_>> for InviteOption {
+        fn from(options: CloseOnConvert<'_>) -> Self {
+            assert!(!options.0.is_admission_closed());
+            options.0.close_admission();
+            Self::default()
+        }
+    }
+
+    // A blocking mutex would also prevent a timeout on the same thread.
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let layer = DialogLayer::new(EndpointBuilder::new().build().inner);
+        let (states, _events) = layer.new_dialog_event_channel();
+        let error = layer.start_invite(CloseOnConvert(&layer), states).err();
+        done.send(error).unwrap();
+    });
+    let error = result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("start_invite blocked during option conversion");
+    assert!(
+        matches!(error, Some(rsipstack::Error::Error(msg)) if msg == AdmissionError::LayerClosed.to_string())
+    );
 }
 
 #[tokio::test]

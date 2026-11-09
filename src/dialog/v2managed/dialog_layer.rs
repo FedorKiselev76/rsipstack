@@ -33,11 +33,13 @@ impl DialogLayer {
         options: impl Into<InviteOption>,
         states: DialogEventSender,
     ) -> crate::Result<(InviteDialog, InitialInviteOperation)> {
+        // A caller's conversion can re-enter the layer.
+        let options = options.into();
         let _gate = self
             .1
             .admit()
             .map_err(|e| crate::Error::Error(e.to_string()))?;
-        let (dialog, operation) = self.0.start_invite(options.into(), states.0)?;
+        let (dialog, operation) = self.0.start_invite(options, states.0)?;
         let waiter = operation.clone();
         self.1
             .track(Some(dialog.id()), "initial-invite", async move {
