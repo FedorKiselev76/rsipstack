@@ -1,7 +1,8 @@
 # Local API experiment: evidence and limitations
 
 Evaluated on 2026-11-06 in the working tree of
-`codex/dialog-api-0.9-experiment`, based on `9fb5ffa`. These results describe
+`codex/dialog-api-0.9-experiment` (now `smart-api`), based on `9fb5ffa`.
+These results describe
 local experimental changes, not a published release. Consumer branches record
 an exact stack revision in their experiment notes. The selected architecture is in
 [DIALOG-API-0.9-PROPOSAL.md](DIALOG-API-0.9-PROPOSAL.md).

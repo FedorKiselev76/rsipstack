@@ -1,7 +1,7 @@
 # Local integration of submitted PRs
 
 This document records the correctness integration baseline. In the local
-`codex/dialog-api-0.9-experiment` checkout, use
+`smart-api` checkout, use
 [DIALOG-API-0.9-STATUS.md](DIALOG-API-0.9-STATUS.md) for the subsequent API
 experiment; the baseline test counts below do not qualify those later changes.
 
