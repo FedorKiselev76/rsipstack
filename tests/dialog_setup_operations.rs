@@ -9,7 +9,7 @@ use rsipstack::{
         initial_operation::CancelCompletion,
         invitation::InviteOption,
         invite_dialog::InviteDialog,
-        operation::OperationError,
+        operation::{OperationError, ResponseOrigin},
         persistence::{
             DialogCheckpoint, DialogCheckpointReason, DialogPersistence, DialogPersistenceConfig,
         },
@@ -538,6 +538,13 @@ impl Node {
         storage: Option<Arc<dyn DialogPersistence>>,
         owned_driver: bool,
     ) -> Result<Self> {
+        Self::with_timer_c(storage, owned_driver, EndpointOption::default().timerc).await
+    }
+    async fn with_timer_c(
+        storage: Option<Arc<dyn DialogPersistence>>,
+        owned_driver: bool,
+        timerc: Duration,
+    ) -> Result<Self> {
         let stop = CancellationToken::new();
         let transport = TransportLayer::new(stop.clone());
         let udp =
@@ -548,6 +555,7 @@ impl Node {
         let option = EndpointOption {
             t1: Duration::from_millis(80),
             t1x64: Duration::from_millis(600),
+            timerc,
             // Managed INVITEs must own ACK even when the raw endpoint is also
             // configured for proxy transactions.
             auto_ack_2xx: false,
@@ -722,6 +730,49 @@ async fn incoming_call(
     let (dialog, task) = node.incoming().await?;
     response(peer, StatusCode::Trying).await?;
     Ok((request, dialog, task))
+}
+
+#[tokio::test]
+async fn initial_invite_only_acks_a_peer_408() -> Result {
+    for origin in [ResponseOrigin::Local, ResponseOrigin::Peer] {
+        let node = Node::with_timer_c(None, false, Duration::from_millis(250)).await?;
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let (_, operation) = node
+            .layer
+            .start_invite(node.options(peer.local_addr()?)?, node.states.clone())?;
+        let (invite, source) = request(&peer, Method::Invite).await?;
+        for status in [StatusCode::Trying, StatusCode::SessionProgress] {
+            answer(&node, &peer, &invite, source, status).await?;
+        }
+        if origin == ResponseOrigin::Peer {
+            answer(&node, &peer, &invite, source, StatusCode::RequestTimeout).await?;
+        }
+        let result = tokio::time::timeout(DEADLINE, operation.wait()).await?;
+        assert_eq!(result.response_origin(), Some(origin));
+        assert_eq!(
+            result.response().unwrap().status_code,
+            StatusCode::RequestTimeout
+        );
+        if origin == ResponseOrigin::Local {
+            assert!(
+                matches!(result.signaling_result(), Err(OperationError::Timeout)),
+                "{:?}",
+                result.signaling_result()
+            );
+            assert!(!result.attempts()[0].ack_sent());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), request(&peer, Method::Ack))
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(result.signaling_result().is_ok());
+            assert!(result.attempts()[0].ack_sent());
+            let (ack, _) = request(&peer, Method::Ack).await?;
+            assert_eq!(ack.cseq_header()?.seq()?, invite.cseq_header()?.seq()?);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

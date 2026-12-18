@@ -1160,14 +1160,9 @@ impl Transaction {
         if self.defer_success_ack && self.state == TransactionState::Accepted {
             self.invite_reservation.lock().take();
         }
-        // Owned initial exchanges retain the Completed window for repeated
-        // negative finals and late successes from an abandoned branch. ACK in
-        // Accepted also leaves the transaction alive until Timer M expires.
+        // ACK in Accepted leaves the transaction alive until Timer M expires.
         if self.state == TransactionState::Completed {
-            if self.force_success_ack && self.original.to_header()?.tag()?.is_none() {
-                return Ok(());
-            }
-            self.transition(TransactionState::Terminated).map(|_| ())
+            self.finish_negative_invite()
         } else {
             debug_assert_eq!(
                 self.state,
@@ -1176,6 +1171,15 @@ impl Transaction {
             );
             Ok(())
         }
+    }
+
+    fn finish_negative_invite(&mut self) -> Result<()> {
+        // Owned initial exchanges retain the Completed window for repeated
+        // negative finals and late successes from an abandoned branch.
+        if self.force_success_ack && self.original.to_header()?.tag()?.is_none() {
+            return Ok(());
+        }
+        self.transition(TransactionState::Terminated).map(|_| ())
     }
 
     /// Receive the next SIP message routed to this transaction.
@@ -1623,8 +1627,13 @@ impl Transaction {
             }
         };
 
+        // Synthetic 408/503 responses have no peer to ACK. Trying to ACK one
+        // would also replace the operation's timeout or transport error.
+        let local_response =
+            self.response_origin == crate::dialog::operation::ResponseOrigin::Local;
         if self.state == TransactionState::Completed
             && new_state == TransactionState::Completed
+            && !local_response
             && self.force_success_ack
             && self.original.to_header().ok()?.tag().ok()?.is_none()
         {
@@ -1678,8 +1687,7 @@ impl Transaction {
         // Accepted alone so Timer M can fire and the §7.2 2xx-retransmit
         // absorption window is preserved.
         let auto_ack_client_invite = self.transaction_type == TransactionType::ClientInvite
-            && !(self.proxy_forwarding
-                && self.response_origin == crate::dialog::operation::ResponseOrigin::Local)
+            && !local_response
             && (new_state == TransactionState::Completed
                 || (new_state == TransactionState::Accepted
                     && (!self.defer_success_ack || self.last_ack.is_some())));
@@ -1710,7 +1718,7 @@ impl Transaction {
         );
         if let Some(operation) = &self.operation {
             operation.response(&resp, self.response_origin);
-            if self.response_origin == crate::dialog::operation::ResponseOrigin::Local {
+            if local_response {
                 operation.failed(if resp.status_code == StatusCode::RequestTimeout {
                     crate::dialog::operation::OperationError::Timeout
                 } else {
@@ -1734,7 +1742,10 @@ impl Transaction {
                 }
             }
         }
-        if auto_ack_client_invite {
+        if local_response && !self.proxy_forwarding && self.state == TransactionState::Completed {
+            // Preserve the usual transaction lifetime without building or caching an ACK.
+            self.finish_negative_invite().ok()?;
+        } else if auto_ack_client_invite {
             if let Err(e) = self.send_ack(connection).await {
                 warn!(
                     key = %self.key,

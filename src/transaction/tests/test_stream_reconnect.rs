@@ -206,11 +206,16 @@ async fn test_send_failure_on_stream_is_reported_at_once() -> Result<()> {
         let request = make_request(method.clone(), peer, 1)?;
         let client = async move {
             let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
-            let mut tx = Transaction::new_client(key, request, inner.clone(), Some(dead));
+            let mut tx = Transaction::new_client(key.clone(), request, inner.clone(), Some(dead));
             tx.send().await?;
             let status = tokio::time::timeout(Duration::from_secs(2), final_status(&mut tx))
                 .await
                 .unwrap_or(None);
+            assert!(tx.is_terminated());
+            assert!(
+                !inner.finished_transactions.contains_key(&key),
+                "local 503 must not cache an ACK"
+            );
             Ok::<_, crate::Error>(status)
         };
 
